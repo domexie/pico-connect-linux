@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PICO Connect Android</string>
+    <string name="start">启动（投屏）</string>
+    <string name="stop">停止</string>
+    <string name="status_stopped">服务未运行。启动后，在头显上打开 PICO Connect 并连接这台手机。</string>
+    <string name="status_running">以“%1$s”运行，TCP %2$d · %3$s</string>
+    <string name="screen_on">投屏已就绪</string>
+    <string name="screen_off">未授权投屏（仅键鼠共享）</string>
+    <string name="headsets">头显</string>
+    <string name="no_headsets">暂无。头显和手机需在同一 Wi-Fi 下；头显 PICO Connect 设置中的“私密访问（仅限同账号）”需保持关闭。</string>
+    <string name="hs_connected">已连接</string>
+    <string name="hs_listed">已发现（请在头显上点击连接）</string>
+    <string name="hs_streaming">正在投屏 %1$s</string>
+    <string name="hs_pch_active">键鼠正在控制头显</string>
+    <string name="hs_pch_pending">等待头显接管键鼠…</string>
+    <string name="capture_on">鼠标和键盘已被捕获，正在控制头显。\n按 Ctrl+Alt+Esc 释放。</string>
+    <string name="capture_off">点击此处（或切回本应用）捕获鼠标和键盘以控制头显。</string>
+    <string name="capture_wait">头显连接后将自动捕获鼠标和键盘。</string>
+    <string name="released_toast">已释放键鼠。点击捕获区域可重新捕获。</string>
+    <string name="settings">设置（下次启动生效）</string>
+    <string name="device_name">在头显上显示的名称</string>
+    <string name="codec">视频编码</string>
+    <string name="fps">最大帧率</string>
+    <string name="bitrate">最大码率（Mbps）</string>
+    <string name="audio">将手机声音传到头显</string>
+    <string name="sensitivity">鼠标灵敏度</string>
+    <string name="scroll_speed">滚轮速度</string>
+    <string name="save">保存</string>
+    <string name="saved">已保存</string>
+    <string name="log">日志</string>
+    <string name="notif_channel">头显连接</string>
+    <string name="notif_text">正在与 PICO 头显共享这台手机</string>
+</resources>

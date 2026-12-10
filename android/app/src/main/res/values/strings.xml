@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PICO Connect Android</string>
+    <string name="start">Start (share screen)</string>
+    <string name="stop">Stop</string>
+    <string name="status_stopped">Service stopped. Start it, then open PICO Connect on the headset and connect to this phone.</string>
+    <string name="status_running">Running as \"%1$s\" on TCP %2$d · %3$s</string>
+    <string name="screen_on">screen sharing ready</string>
+    <string name="screen_off">no screen sharing (keyboard &amp; mouse only)</string>
+    <string name="headsets">Headsets</string>
+    <string name="no_headsets">None yet. Headset and phone must be on the same Wi-Fi; in the headset\'s PICO Connect settings keep \"Private Access\" off.</string>
+    <string name="hs_connected">connected</string>
+    <string name="hs_listed">listed (press Connect on the headset)</string>
+    <string name="hs_streaming">streaming screen %1$s</string>
+    <string name="hs_pch_active">keyboard &amp; mouse control the headset</string>
+    <string name="hs_pch_pending">waiting for the headset to take keyboard &amp; mouse…</string>
+    <string name="capture_on">Mouse and keyboard are captured and control the headset.\nCtrl+Alt+Esc releases them.</string>
+    <string name="capture_off">Click here (or switch back to this app) to capture the mouse and keyboard for the headset.</string>
+    <string name="capture_wait">Mouse and keyboard will be captured once a headset connects.</string>
+    <string name="released_toast">Mouse &amp; keyboard released. Click the capture area to take them again.</string>
+    <string name="settings">Settings (applied on next start)</string>
+    <string name="device_name">Name shown on the headset</string>
+    <string name="codec">Video codec</string>
+    <string name="codec_h265" translatable="false">H.265 / HEVC</string>
+    <string name="codec_h264" translatable="false">H.264 / AVC</string>
+    <string name="fps">Max frame rate</string>
+    <string name="bitrate">Max bitrate (Mbps)</string>
+    <string name="audio">Stream phone audio to the headset</string>
+    <string name="sensitivity">Mouse sensitivity</string>
+    <string name="scroll_speed">Scroll speed</string>
+    <string name="save">Save</string>
+    <string name="saved">Saved</string>
+    <string name="log">Log</string>
+    <string name="notif_channel">Headset connection</string>
+    <string name="notif_text">Sharing this phone with PICO headsets</string>
+</resources>

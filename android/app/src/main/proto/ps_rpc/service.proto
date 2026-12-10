@@ -1,0 +1,106 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+option java_package = "pico.proto.rpc";
+option java_multiple_files = true;
+option java_outer_classname = "PsRpcServiceProto";
+
+import public "ps_rpc/common.proto";
+import public "ps_rpc/session.proto";
+import public "ps_rpc/event/event.proto";
+
+message ConnectPeerServiceReq {
+  ps_rpc.DeviceInfo device_info = 1;
+  ps_rpc.ServiceInfo service_info = 2;
+  string connection_id = 3;
+  string telemetry_trace_id = 4;
+}
+
+message ConnectPeerServiceResp {
+  ps_rpc.Result result = 1;
+  ps_rpc.DeviceInfo device_info = 2;
+  ps_rpc.ServiceInfo service_info = 3;
+  string connection_id = 4;
+  string telemetry_trace_id = 5;
+}
+
+message DisconnectPeerServiceReq {
+  int32 reason_code = 1;
+  string service_id = 2;
+  string connection_id = 3;
+}
+
+message DisconnectPeerServiceResp {
+  ps_rpc.Result result = 1;
+  string service_id = 2;
+  string connection_id = 3;
+}
+
+message KeepAliveReq {
+  int64 timestamp = 1;
+  string service_id = 2;
+  string connection_id = 3;
+  string service_version = 4;
+}
+
+message KeepAliveResp {
+  int64 timestamp = 1;
+  string service_id = 2;
+  string connection_id = 3;
+  string service_version = 4;
+}
+
+message ClockSyncReq {
+  uint32 sequence = 1;
+  int64 t1_us = 2;
+}
+
+message ClockSyncResp {
+  uint32 sequence = 1;
+  int64 t1_us = 2;
+  int64 t2_us = 3;
+  int64 t3_us = 4;
+}
+
+message AllocateSwitchChannelEvent {
+  string switch_type = 1;
+  int32 channel_id = 2;
+}
+
+message ReleaseSwitchChannelEvent {
+  string switch_type = 1;
+  int32 channel_id = 2;
+}
+
+message CompatibleConnectPeerServiceReq {
+  string service_id = 1;
+  string service_name = 2;
+  string service_version = 3;
+  string device_id = 4;
+  string device_name = 5;
+  string device_os_type = 6;
+}
+
+message CompatibleConnectPeerServiceResp {
+  ps_rpc.Result result = 1;
+  string service_id = 2;
+  string service_name = 3;
+  string service_version = 4;
+  string device_id = 5;
+  string device_name = 6;
+  string device_os_type = 7;
+}
+
+message CompatibleServiceEventNotify {
+  string subject_type = 1;
+  ps_rpc.EventMessage event = 1001;
+}
+
+message CompatibleUpdateClientInfoNotify {
+  bool added_flag = 1;
+  string client_id = 2;
+  string client_name = 3;
+  string client_version = 4;
+  string client_description = 5;
+}

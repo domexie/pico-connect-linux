@@ -1,0 +1,144 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+option java_package = "pico.proto.rpc";
+option java_multiple_files = true;
+option java_outer_classname = "PsRpcSessionProto";
+
+import public "ps_rpc/common.proto";
+
+enum Direction {
+  kUndefinedDirection = 0;
+  kSend = 1;
+  kReceive = 2;
+  kSendAndReceive = 3;
+}
+
+enum SessionState {
+  kSessionUndefined = 0;
+  kSessionStateIdle = 1;
+  kSessionStateTrying = 2;
+  kSessionStateReady = 3;
+  kSessionStateFinished = 4;
+  kSessionStateError = 5;
+}
+
+message ConnectionConfig {
+  ps_rpc.ConnectionType connection_type = 1;
+  bytes addr = 2;
+  uint32 port = 3;
+  ps_rpc.Direction direction = 4;
+  uint32 channel = 5;
+}
+
+message RtpParam {
+  uint32 payload_type = 1;
+  uint32 ssrc = 2;
+}
+
+message PackageConfig {
+  enum PackageType {
+    kUndefinedPacketType = 0;
+    kRtp = 1;
+    kRaw = 2;
+    kDynamic = 3;
+    kDynamicExtension = 4;
+  }
+  ps_rpc.PackageConfig.PackageType packet_type = 1;
+  ps_rpc.RtpParam rtp_param = 2;
+}
+
+message AudioCodecConfig {
+  enum AudioCodecType {
+    kUndefinedAudioCodecType = 0;
+    kPcm = 1;
+  }
+  ps_rpc.AudioCodecConfig.AudioCodecType audio_codec_type = 1;
+  uint32 channels = 2;
+  uint32 sample_depth = 3;
+  uint32 sample_rate = 4;
+}
+
+message VideoCodecConfig {
+  enum VideoCodecType {
+    kUndefinedVideoCodecType = 0;
+    kH264 = 1;
+    kH265 = 2;
+    kAV1 = 3;
+  }
+  enum VideoBitDepth {
+    k8Bit = 0;
+    k10Bit = 1;
+  }
+  ps_rpc.VideoCodecConfig.VideoCodecType video_codec_type = 1;
+  int32 width = 2;
+  int32 height = 3;
+  int32 bitrate_kbps = 4;
+  int32 fps = 5;
+  bool slice_enabled = 6;
+  uint32 gop = 7;
+  ps_rpc.VideoCodecConfig.VideoBitDepth bit_depth = 8;
+}
+
+message AudioStream {
+  bytes stream_id = 1;
+  ps_rpc.AudioCodecConfig audio_codec_config = 2;
+  ps_rpc.ConnectionConfig connection_config = 3;
+  ps_rpc.PackageConfig package_config = 4;
+}
+
+message VideoStream {
+  bytes stream_id = 1;
+  bytes description = 2;
+  ps_rpc.VideoCodecConfig video_codec_config = 3;
+  ps_rpc.ConnectionConfig connection_config = 4;
+  ps_rpc.PackageConfig package_config = 5;
+  int32 render_width = 6;
+  int32 render_height = 7;
+  int32 effective_width = 8;
+  int32 effective_height = 9;
+  bool alpha_extension = 10;
+  ps_rpc.DepthLayoutMode depth_layout_mode = 11;
+  int32 alpha_transmission_mode = 12;
+}
+
+message EventStream {
+  bytes stream_id = 1;
+  ps_rpc.ConnectionConfig connection_config = 2;
+}
+
+message UdpProbeParam {
+  uint32 port = 1;
+  uint64 nonce = 2;
+  uint32 version = 3;
+}
+
+message SessionParam {
+  bytes session_id = 1;
+  bytes description = 2;
+  ps_rpc.ConnectionType connection_type = 3;
+  repeated ps_rpc.AudioStream audio_streams = 4;
+  repeated ps_rpc.VideoStream video_streams = 5;
+  repeated ps_rpc.EventStream event_streams = 6;
+  ps_rpc.UdpProbeParam udp_probe = 7;
+}
+
+message CreateSessionReq {
+  ps_rpc.SessionParam session_param = 1;
+}
+
+message CreateSessionResp {
+  ps_rpc.Result result = 1;
+  bytes session_id = 2;
+}
+
+message UpdateSessionStateReq {
+  ps_rpc.SessionState session_state = 1;
+  ps_rpc.SessionParam session_param = 2;
+}
+
+message UpdateSessionStateResp {
+  ps_rpc.Result result = 1;
+  bytes session_id = 2;
+}

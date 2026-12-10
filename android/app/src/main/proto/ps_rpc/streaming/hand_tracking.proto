@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+option java_package = "pico.proto.rpc";
+option java_multiple_files = true;
+option java_outer_classname = "PsRpcStreamingHandTrackingProto";
+
+import public "ps_rpc/common.proto";
+import public "ps_rpc/streaming/common.proto";
+
+message ChangeHandTrackingStateEvent {
+  bool enable_flag = 1;
+}
+
+message HandInteractionInputState {
+  bool active = 1;
+  bool ready = 2;
+  bool pose_valid = 3;
+  float value = 4;
+  ps_rpc.Pose pose = 5;
+}
+
+message HandInteractionState {
+  ps_rpc.HandInteractionInputState pinch = 1;
+  ps_rpc.HandInteractionInputState poke = 2;
+  ps_rpc.HandInteractionInputState aim_activate = 3;
+  ps_rpc.HandInteractionInputState grasp = 4;
+}
+
+message HandAimState {
+  uint64 status = 1;
+  ps_rpc.Pose aim_pose = 2;
+  float pinch_strength_index = 4;
+  float pinch_strength_middle = 5;
+  float pinch_strength_ring = 6;
+  float pinch_strength_little = 7;
+  float click_strength = 8;
+}
+
+message HandJointLocation {
+  uint64 location_flags = 1;
+  ps_rpc.Pose pose = 2;
+  float radius = 3;
+}
+
+message HandJointVelocity {
+  uint64 velocity_flags = 1;
+  ps_rpc.Vector linear_velocity = 2;
+  ps_rpc.Vector angular_velocity = 3;
+}
+
+message HandJointLocations {
+  ps_rpc.SideType side_type = 1001;
+  int64 timestamp_ns = 1002;
+  bool is_active = 1;
+  repeated ps_rpc.HandJointLocation joint_locations = 2;
+  repeated ps_rpc.HandJointVelocity joint_velocities = 3;
+  ps_rpc.HandAimState aim_state = 4;
+  ps_rpc.HandInteractionState interaction_state = 5;
+}
+
+message HandJointLocationsEvent {
+  repeated ps_rpc.HandJointLocations hand_joints = 1;
+}

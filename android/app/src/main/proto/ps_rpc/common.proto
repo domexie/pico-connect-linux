@@ -1,0 +1,58 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+option java_package = "pico.proto.rpc";
+option java_multiple_files = true;
+option java_outer_classname = "PsRpcCommonProto";
+
+enum ConnectionType {
+  kConnectionUndef = 0;
+  kConnectionUdp = 1;
+  kConnectionTcp = 2;
+  kConnectionUsb = 3;
+}
+
+enum DeviceType {
+  kDeviceTypeUndef = 0;
+  kDeviceTypeHead = 1;
+  kDeviceTypeHandController = 2;
+  kDeviceTypeView = 3;
+  kDeviceTypeHeadBackup = 4;
+}
+
+enum SideType {
+  kSideUndef = 0;
+  kSideLeft = 1;
+  kSideRight = 2;
+  kSideBoth = 3;
+}
+
+enum StreamingServiceType {
+  kStreamingServiceMR = 0;
+  kStreamingServiceMRExternal = 1;
+}
+
+enum DepthLayoutMode {
+  kDepthLayoutDynamic = 0;
+  kDepthLayoutFixed256 = 1;
+}
+
+message Result {
+  int32 result_code = 1;
+  string description = 2;
+}
+
+message DeviceInfo {
+  string device_id = 1;
+  string device_name = 2;
+  string device_os_type = 3;
+  string device_version = 4;
+}
+
+message ServiceInfo {
+  string service_id = 1;
+  string service_name = 2;
+  string service_version = 3;
+  ps_rpc.StreamingServiceType service_type = 4;
+}

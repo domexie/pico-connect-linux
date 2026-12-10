@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package ps_service;
+
+option java_package = "pico.proto.service";
+option java_multiple_files = true;
+option java_outer_classname = "ServiceDetectorBroadcastMessageProto";
+
+message BroadcastMessage {
+  string password = 1;
+  string id = 2;
+  uint32 port = 3;
+}

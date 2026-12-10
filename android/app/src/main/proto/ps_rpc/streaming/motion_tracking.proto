@@ -1,0 +1,88 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+option java_package = "pico.proto.rpc";
+option java_multiple_files = true;
+option java_outer_classname = "PsRpcStreamingMotionTrackingProto";
+
+import public "ps_rpc/common.proto";
+import public "ps_rpc/streaming/common.proto";
+
+enum MotionTrackerConnectionState {
+  kMotionTrackerDisconnected = 0;
+  kMotionTrackerConnected = 1;
+}
+
+enum MotionTrackerChargingStatePICO {
+  kMotionTrackerChargingStateUnknownPICO = 0;
+  kMotionTrackerChargingStateNotChargingPICO = 1;
+  kMotionTrackerChargingStateChargingPICO = 2;
+  kMotionTrackerChargingStateFullPICO = 3;
+}
+
+message MotionTrackerConnectionStateChangedEvent {
+  uint64 tracker_id = 1;
+  ps_rpc.MotionTrackerConnectionState state = 2;
+}
+
+message RequestMotionTrackerDevice {
+  int32 tracker_count = 1;
+}
+
+message RequestMotionTrackerCompleteEvent {
+  int32 tracker_count = 1;
+  repeated uint64 tracker_ids = 2;
+  int32 result = 3;
+}
+
+message MotionTrackerSpaceVelocity {
+  uint64 velocity_flags = 1;
+  ps_rpc.Vector linear_velocity = 2;
+  ps_rpc.Vector linear_acceleration = 3;
+  ps_rpc.Vector angular_velocity = 4;
+  ps_rpc.Vector angular_acceleration = 5;
+}
+
+message MotionTrackerSpaceLocation {
+  uint32 tracker_id = 1;
+  uint64 location_flags = 2;
+  ps_rpc.Pose pose = 3;
+  ps_rpc.MotionTrackerSpaceVelocity space_velocity = 4;
+}
+
+message LocateMotionTrackerData {
+  int64 timestamp_ns = 1;
+  repeated ps_rpc.MotionTrackerSpaceLocation tracker_locations = 2;
+}
+
+message GetMotionTrackerConnectState {
+  int64 timestamp_ms = 1;
+}
+
+message MotionConnectState {
+  int32 tracker_sum = 1;
+  repeated string tracker_sn = 2;
+}
+
+message StartMotionTracker {
+  int64 timestamp_ms = 1;
+}
+
+message StopMotionTracker {
+  int64 timestamp_ms = 1;
+}
+
+message MotionTrackerBatteryStatePICO {
+  float battery_level = 1;
+  ps_rpc.MotionTrackerChargingStatePICO charging_state = 2;
+}
+
+message GetMotionTrackerBatteryStatePICO {
+  uint64 tracker_id = 1;
+}
+
+message MotionTrackerPowerKeyEvent {
+  uint64 tracker_id = 1;
+  bool is_long_click = 2;
+}

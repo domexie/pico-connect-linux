@@ -1,0 +1,24 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+option java_package = "pico.proto.rpc";
+option java_multiple_files = true;
+option java_outer_classname = "PsRpcStreamingFaceTrackingProto";
+
+import public "ps_rpc/common.proto";
+import public "ps_rpc/streaming/common.proto";
+
+message ChangeFaceTrackingStateEvent {
+  bool enable_flag = 1;
+  int32 facial_simulation_mode = 2;
+}
+
+message FacialSimulationDataEvent {
+  int64 timestamp_ns = 1001;
+  bool is_active = 1;
+  bool upper_face_data_valid = 2;
+  bool lower_face_data_valid = 3;
+  repeated float face_expression_weight = 4;
+  repeated float lip_expression_data = 5;
+}

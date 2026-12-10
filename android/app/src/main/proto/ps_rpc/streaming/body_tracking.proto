@@ -1,0 +1,82 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+option java_package = "pico.proto.rpc";
+option java_multiple_files = true;
+option java_outer_classname = "PsRpcStreamingBodyTrackingProto";
+
+import public "ps_rpc/common.proto";
+import public "ps_rpc/streaming/common.proto";
+
+message BodyTrackingBoneLength {
+  float head = 1;
+  float neck = 2;
+  float torso = 3;
+  float hip = 4;
+  float upper_leg = 5;
+  float lower_leg = 6;
+  float foot = 7;
+  float shoulder = 8;
+  float upper_arm = 9;
+  float lower_arm = 10;
+  float hand = 11;
+}
+
+message ChangeBodyTrackingStateEvent {
+  bool enable_flag = 1;
+  int32 body_joint_set = 2;
+  ps_rpc.BodyTrackingBoneLength bone_length = 3;
+  int32 alg_mode = 4;
+}
+
+message StartBodyTrackingCalibAppEvent {
+  bytes calib_flag_string = 1;
+  int32 calib_mode = 2;
+  bool show_prompt = 3;
+}
+
+message BodyJointLocation {
+  uint64 location_flags = 1;
+  ps_rpc.Pose pose = 2;
+  float radius = 3;
+}
+
+message BodyJointVelocity {
+  uint64 velocity_flags = 1;
+  ps_rpc.Vector linear_velocity = 2;
+  ps_rpc.Vector angular_velocity = 3;
+}
+
+message BodyJointAcceleration {
+  uint64 acceleration_flags = 1;
+  ps_rpc.Vector linear_acceleration = 2;
+  ps_rpc.Vector angular_acceleration = 3;
+}
+
+message BodyJointLocationsEvent {
+  int64 timestamp_ns = 1001;
+  bool is_active = 1;
+  repeated ps_rpc.BodyJointLocation joint_locations = 2;
+  repeated ps_rpc.BodyJointVelocity joint_velocities = 3;
+  repeated ps_rpc.BodyJointAcceleration joint_accelerations = 4;
+  repeated uint32 posture_flags = 5;
+  repeated ps_rpc.Pose global_pose = 6;
+}
+
+message UpdateBodyTrackingStateEvent {
+  int32 api_version = 1;
+  int32 tracking_mode = 2;
+  int32 state_code = 3;
+  int32 status_code = 4;
+  int32 error_code = 5;
+  uint32 connect_band_count = 6;
+  repeated uint32 fitness_band = 7;
+}
+
+message UpdateBodyTrackerStateEvent {
+  bool calibrate_flag = 1;
+  int32 motion_tracker_mode = 2;
+  repeated uint32 connected_tracker_id = 3;
+  repeated string connected_tracker_sn = 4;
+}

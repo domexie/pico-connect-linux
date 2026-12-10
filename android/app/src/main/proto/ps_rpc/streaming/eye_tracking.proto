@@ -1,0 +1,59 @@
+syntax = "proto3";
+
+package ps_rpc;
+
+option java_package = "pico.proto.rpc";
+option java_multiple_files = true;
+option java_outer_classname = "PsRpcStreamingEyeTrackingProto";
+
+import public "ps_rpc/common.proto";
+import public "ps_rpc/streaming/common.proto";
+
+message EyeGazeData2D {
+  float left_eye_gaze_x = 1;
+  float left_eye_gaze_y = 2;
+  float right_eye_gaze_x = 3;
+  float right_eye_gaze_y = 4;
+}
+
+message ChangeEyeTrackingStateEvent {
+  bool enable_flag = 1;
+}
+
+message EyeTrackingDataKHR {
+  ps_rpc.Vector position = 1;
+  ps_rpc.Quaternion rotation = 2;
+}
+
+message EyeTrackingDataPICO {
+  int32 left_eye_pose_status = 1;
+  int32 right_eye_pose_status = 2;
+  int32 combined_eye_pose_status = 3;
+  ps_rpc.Vector left_eye_gaze_position = 4;
+  ps_rpc.Vector right_eye_gaze_position = 5;
+  ps_rpc.Vector combined_eye_gaze_position = 6;
+  ps_rpc.Vector left_eye_gaze_vector = 7;
+  ps_rpc.Vector right_eye_gaze_vector = 8;
+  ps_rpc.Vector combined_eye_gaze_vector = 9;
+  float left_eye_openness = 10;
+  float right_eye_openness = 11;
+  float left_eye_pupil_dilation = 12;
+  float right_eye_pupil_dilation = 13;
+  ps_rpc.Vector left_inner_eye_corner_position = 14;
+  ps_rpc.Vector right_inner_eye_corner_position = 15;
+  ps_rpc.Vector foveated_gaze_direction = 16;
+  int32 foveated_gaze_tracking_state = 17;
+  ps_rpc.Vector left_eye_pupil_position = 18;
+  ps_rpc.Vector right_eye_pupil_position = 19;
+  int32 eye_image_width = 20;
+  int32 eye_image_height = 21;
+}
+
+message EyeTrackingDataEvent {
+  int64 timestamp_ns = 1;
+  bool et_khr_available = 1001;
+  ps_rpc.EyeTrackingDataKHR et_khr = 1002;
+  bool et_pico_available = 2001;
+  ps_rpc.EyeTrackingDataPICO et_pico = 2003;
+  ps_rpc.EyeGazeData2D gaze_data = 2004;
+}

@@ -1,0 +1,335 @@
+syntax = "proto3";
+
+package ps_rpc.pico_connect;
+
+option java_package = "pico.proto.connect";
+option java_multiple_files = true;
+option java_outer_classname = "PsRpcPicoConnectDesktopProto";
+
+import public "ps_rpc/common.proto";
+import public "ps_rpc/streaming/common.proto";
+
+enum DisplayType {
+  kDisplayTypeUndef = 0;
+  kDisplayTypePhysical = 1;
+  kDisplayTypePICOVirtual = 2;
+  kDisplayTypeWindow = 3;
+  kDisplayTypePICOPhysical = 4;
+}
+
+enum TouchEventType {
+  kTouchEventTypeDown = 0;
+  kTouchEventTypeUp = 1;
+  kTouchEventTypeMove = 2;
+  kTouchEventTypeHover = 3;
+  kTouchEventTypeUndef = -1;
+}
+
+enum MultiMotionToolType {
+  kMultiMotionToolTypeUnknown = 0;
+  kMultiMotionToolTypeFinger = 1;
+  kMultiMotionToolTypeStylus = 2;
+  kMultiMotionToolTypeMouse = 3;
+  kMultiMotionToolTypeEraser = 4;
+  kMultiMotionToolTypePalm = 5;
+}
+
+enum MultiMotionActionMasked {
+  kMultiMotionActionDown = 0;
+  kMultiMotionActionUp = 1;
+  kMultiMotionActionMove = 2;
+  kMultiMotionActionCancel = 3;
+  kMultiMotionActionOutside = 4;
+  kMultiMotionActionPointerDown = 5;
+  kMultiMotionActionPointerUp = 6;
+  kMultiMotionActionHoverMove = 7;
+  kMultiMotionActionScroll = 8;
+  kMultiMotionActionHoverEnter = 9;
+  kMultiMotionActionHoverExit = 10;
+  kMultiMotionActionButtonPress = 11;
+  kMultiMotionActionButtonRelease = 12;
+  kMultiMotionActionUndef = -1;
+}
+
+enum MouseCursorStyle {
+  kMouseCursorStyleUnknown = 0;
+  kMouseCursorStyleDefault = 1;
+  kMouseCursorStyleText = 2;
+  kMouseCursorStyleCrosshair = 3;
+  kMouseCursorStyleHand = 4;
+  kMouseCursorStyleResizeHorizontal = 5;
+  kMouseCursorStyleResizeVertical = 6;
+  kMouseCursorStyleResizeDiagonalNWSE = 7;
+  kMouseCursorStyleResizeDiagonalNESW = 8;
+  kMouseCursorStyleGrab = 9;
+  kMouseCursorStyleGrabbing = 10;
+  kMouseCursorStyleNotAllowed = 11;
+}
+
+enum InputDeviceType {
+  kInputDeviceNone = 0;
+  kInputDeviceMouse = 1;
+  kInputDeviceKeyboardApple = 2;
+  kInputDeviceKeyboardWindows = 3;
+  kInputDeviceKeyboardUInput = 4;
+  kInputDeviceKeyboardAndroid = 5;
+}
+
+message Resolution {
+  float width = 1;
+  float height = 2;
+  double scale = 3;
+}
+
+message DisplayInfo {
+  string display_id = 101;
+  ps_rpc.pico_connect.DisplayType display_type = 102;
+  string display_name = 103;
+  int32 refresh_rate_khz = 104;
+  bool main_display = 105;
+  bool connected = 106;
+  optional bool capturable = 107;
+  float origin_x = 201;
+  float origin_y = 202;
+  ps_rpc.pico_connect.Resolution current_resolution = 203;
+  repeated ps_rpc.pico_connect.Resolution resolution_list = 204;
+  int32 rotation_clockwise_degree = 205;
+}
+
+message StartDisplayDetectRequest {
+  string request_id = 101;
+}
+
+message StartDisplayDetectResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 102;
+  repeated ps_rpc.pico_connect.DisplayInfo display_infos = 201;
+}
+
+message StopDisplayDetectRequest {
+  string request_id = 101;
+}
+
+message StopDisplayDetectResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 102;
+}
+
+message UpdateDisplayEvent {
+  bool add_flag = 101;
+  ps_rpc.pico_connect.DisplayInfo display_info = 201;
+}
+
+message LaunchDisplayRequest {
+  string request_id = 101;
+  string display_id = 201;
+}
+
+message LaunchDisplayResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 102;
+  ps_rpc.pico_connect.DisplayInfo display_info = 201;
+}
+
+message AddVirtualDisplayRequest {
+  string request_id = 101;
+  int32 frame_rate = 201;
+}
+
+message AddVirtualDisplayResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 102;
+  ps_rpc.pico_connect.DisplayInfo display_info = 201;
+}
+
+message CloseDisplayRequest {
+  string request_id = 101;
+  repeated string display_id = 201;
+}
+
+message CloseDisplayResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 102;
+  repeated string display_id = 201;
+}
+
+message DisplayStreamingParam {
+  string display_id = 101;
+  ps_rpc.pico_connect.Resolution resolution = 201;
+  int32 frame_rate = 202;
+  int32 bitrate_kbps = 203;
+  ps_rpc.Result reason = 301;
+  ps_rpc.pico_connect.Resolution capture_resolution = 302;
+  int32 rotation_clockwise_degree = 303;
+}
+
+message StartDisplayStreamingRequest {
+  string request_id = 101;
+  repeated ps_rpc.pico_connect.DisplayStreamingParam streaming_params = 102;
+}
+
+message StartDisplayStreamingResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 102;
+  repeated ps_rpc.pico_connect.DisplayStreamingParam streaming_params = 201;
+}
+
+message ChangeDisplayStreamingParamRequest {
+  string request_id = 101;
+  repeated ps_rpc.pico_connect.DisplayStreamingParam streaming_params = 201;
+}
+
+message ChangeDisplayStreamingParamResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 102;
+  repeated ps_rpc.pico_connect.DisplayStreamingParam streaming_params = 201;
+}
+
+message StopDisplayStreamingRequest {
+  string request_id = 101;
+  bool stop_all_flag = 201;
+  repeated string display_ids = 202;
+}
+
+message StopDisplayStreamingResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 102;
+}
+
+message DisplayWindowLayout {
+  string display_id = 101;
+  float origin_x = 201;
+  float origin_y = 202;
+  int32 width = 203;
+  int32 height = 204;
+}
+
+message ChangeDisplayWindowLayoutEvent {
+  repeated ps_rpc.pico_connect.DisplayWindowLayout window_layouts = 201;
+}
+
+message SetDisplayResolutionRequest {
+  string request_id = 101;
+  string display_id = 201;
+  ps_rpc.pico_connect.Resolution resolution = 202;
+}
+
+message SetDisplayResolutionResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 102;
+  string display_id = 201;
+  ps_rpc.pico_connect.Resolution resolution = 202;
+}
+
+message UpdatePICOConnectFocusStateEvent {
+  bool focus_state = 101;
+}
+
+message UpdateDisplayConnectedStateEvent {
+  ps_rpc.pico_connect.DisplayInfo display_info = 101;
+}
+
+message UpdateDisplayLayoutEvent {
+  repeated ps_rpc.pico_connect.DisplayInfo display_info = 101;
+}
+
+message UpdateMainDisplayEvent {
+  repeated ps_rpc.pico_connect.DisplayInfo display_info = 101;
+}
+
+message TouchEvent {
+  uint64 timestamp = 1;
+  ps_rpc.pico_connect.TouchEventType event_type = 2;
+  float pos_x = 3;
+  float pos_y = 4;
+}
+
+message MultipleTouchEvent {
+  repeated ps_rpc.pico_connect.TouchEvent events = 1;
+  string display_id = 2;
+}
+
+message ToggleVirtualKeyboardEvent {
+  int32 state = 1;
+}
+
+message UpdateGraphicImageEvent {
+  uint64 timestamp = 1;
+  string display_id = 2;
+  int64 texture_handle = 3;
+  float sharpening = 4;
+  uint32 src_width = 5;
+  uint32 src_height = 6;
+  uint32 effective_width = 7;
+  uint32 effective_height = 8;
+  float mipmap_bias = 9;
+  ps_rpc.VideoFrameExtensionExternalOffscreenFrameMetadata external_offscreen_frame_metadata = 12;
+}
+
+message ChangeAudioPauseStateEvent {
+  bool pause_flag = 201;
+}
+
+message MotionEvent {
+  int64 timestamp_ms = 101;
+  string display_id = 102;
+  int32 device_id = 201;
+  int32 action_event = 202;
+  float normalized_x = 203;
+  float normalized_y = 204;
+  int32 axis_type = 301;
+  int32 axis_value = 302;
+}
+
+message MultiMotionPointer {
+  int32 pointer_id = 1;
+  float x_norm = 2;
+  float y_norm = 3;
+  ps_rpc.pico_connect.MultiMotionToolType tool_type = 4;
+  optional float pressure = 5;
+}
+
+message MultiMotionEvent {
+  string display_id = 101;
+  int64 timestamp_ms = 102;
+  int32 source = 103;
+  ps_rpc.pico_connect.MultiMotionActionMasked action_masked = 201;
+  int32 action_index = 202;
+  int32 pointer_count = 203;
+  repeated ps_rpc.pico_connect.MultiMotionPointer pointers = 204;
+  optional int32 buttons = 301;
+}
+
+message XRShellInputButtonEvent {
+  int64 timestamp_ms = 101;
+  int32 source_type = 201;
+  int32 button_id = 202;
+  bool active = 203;
+}
+
+message MouseCursorStyleEvent {
+  ps_rpc.pico_connect.MouseCursorStyle style = 1;
+}
+
+message InputDeviceEvent {
+  ps_rpc.pico_connect.InputDeviceType type = 1;
+  int32 keycode = 2;
+  bool down = 3;
+  ps_rpc.Vector relative = 4;
+  ps_rpc.Vector absolute = 5;
+}
+
+message SetPrivacyModeRequest {
+  string request_id = 1;
+  int32 privacy_mode = 2;
+}
+
+message SetPrivacyModeResponse {
+  string request_id = 1;
+  ps_rpc.Result result = 2;
+  int32 privacy_mode = 3;
+}
+
+message UpdatePrivacyModeEvent {
+  int32 privacy_mode = 1;
+}

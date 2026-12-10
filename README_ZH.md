@@ -34,6 +34,7 @@ pico-connect-linux 是 PICO 互联（PICO Connect）PC 端的开源 Linux 实现
 - [桌面串流、输入与音频](docs/DESKTOP_ZH.md)
 - [DP-VR 配置、清晰度档位与调试](docs/DPVR_ZH.md)
 - [头显 HDR：行为、实测与测试模式](docs/HDR_ZH.md)
+- [安卓应用（手机投屏 + 键鼠控制头显）](android/README.md)
 
 ## 系统支持
 

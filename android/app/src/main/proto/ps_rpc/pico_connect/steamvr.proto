@@ -1,0 +1,198 @@
+syntax = "proto3";
+
+package ps_rpc.pico_connect;
+
+option java_package = "pico.proto.connect";
+option java_multiple_files = true;
+option java_outer_classname = "PsRpcPicoConnectSteamvrProto";
+
+import public "ps_rpc/common.proto";
+
+enum SteamVRState {
+  kSteamVRStateUndef = 0;
+  kSteamVRStateInstalled = 1;
+  kSteamVRStateConnected = 2;
+  kSteamVRStateStreaming = 3;
+}
+
+enum SteamVRAppOperation {
+  kSteamVRAppOPUndef = 0;
+  kSteamVRAppOPOpen = 1;
+  kSteamVRAppOPClose = 2;
+  kSteamVRAppOPUpdate = 3;
+}
+
+message InitializeSteamVRDriverRequest {
+  string request_id = 101;
+  ps_rpc.DeviceInfo hmd_device_info = 201;
+  int32 width = 202;
+  int32 height = 203;
+  int32 frame_rate = 204;
+  bool half_frame_rate_flag = 205;
+}
+
+message InitializeSteamVRDriverResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 102;
+  int32 width = 201;
+  int32 height = 202;
+  int32 frame_rate = 204;
+  bool half_frame_rate_flag = 205;
+}
+
+message ChangeDriverFrameRateEvent {
+  int32 frame_rate = 101;
+}
+
+message UpdateWaitPresentTimeoutEvent {
+  int32 timeout_ms = 101;
+}
+
+message StartSteamVRDriverRequest {
+  string request_id = 101;
+  ps_rpc.DeviceInfo hmd_device_info = 201;
+  ps_rpc.ConnectionType connect_type = 202;
+}
+
+message StartSteamVRDriverResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 102;
+}
+
+message StopSteamVRDriverRequest {
+  string request_id = 101;
+  ps_rpc.Result reason = 102;
+}
+
+message StopSteamVRDriverResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 102;
+}
+
+message DevicePoseAdjustment {
+  ps_rpc.DeviceType device_type = 1;
+  optional ps_rpc.SideType hand_side = 2;
+  double x = 3;
+  double y = 4;
+  double z = 5;
+  double pitch = 6;
+  double yaw = 7;
+  double roll = 8;
+}
+
+message DevicePoseAdjustmentEvent {
+  repeated ps_rpc.pico_connect.DevicePoseAdjustment data_arr = 1;
+}
+
+message MotionTrackerAdjustment {
+  uint32 tracker_id = 1;
+  double x = 3;
+  double y = 4;
+  double z = 5;
+  double pitch = 6;
+  double yaw = 7;
+  double roll = 8;
+}
+
+message MotionTrackerAdjustmentEvent {
+  repeated ps_rpc.pico_connect.MotionTrackerAdjustment data_arr = 1;
+}
+
+message GetSteamVRStateRequest {
+  string request_id = 101;
+}
+
+message GetSteamVRStateResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 102;
+  ps_rpc.pico_connect.SteamVRState state = 201;
+}
+
+message UpdateSteamVRStateEvent {
+  ps_rpc.pico_connect.SteamVRState steamvr_state = 101;
+}
+
+message BodyTrackerConfig {
+  int32 joint_type = 1;
+  bool enable_flag = 2;
+}
+
+message ChangeBodyTrackerConfigEvent {
+  repeated ps_rpc.pico_connect.BodyTrackerConfig config = 1;
+}
+
+message ChangeHalfFrameRateFlagEvent {
+  bool half_frame_rate_flag = 101;
+}
+
+message ChangeHandInteractiveFlagEvent {
+  bool enable_flag = 101;
+}
+
+message ChangeFrameRateEvent {
+  int32 frame_rate = 101;
+}
+
+message ClockSyncStatsEvent {
+  int64 clock_offset_delta_us = 101;
+  double avg_fps = 102;
+}
+
+message LaunchSteamVRRequest {
+  string request_id = 101;
+}
+
+message LaunchSteamVRResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 201;
+}
+
+message UpdateSteamVRAppEvent {
+  ps_rpc.pico_connect.SteamVRAppOperation operation = 101;
+  string app_name = 201;
+  string app_id = 202;
+}
+
+message StartSteamVRStreamingRequest {
+  string request_id = 101;
+}
+
+message StartSteamVRStreamingResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 102;
+}
+
+message StopSteamVRStreamingRequest {
+  string request_id = 101;
+}
+
+message StopSteamVRStreamingResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 102;
+}
+
+message StartSpatialStreamingRequest {
+  string request_id = 101;
+}
+
+message StartSpatialStreamingResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 102;
+}
+
+message StopSpatialStreamingRequest {
+  string request_id = 101;
+}
+
+message StopSpatialStreamingResponse {
+  string request_id = 101;
+  ps_rpc.Result result = 102;
+}
+
+message UpdateGameEnvStateEvent {
+  ps_rpc.Result result = 101;
+}
+
+message OperateGameEnvCheckEvent {
+  int32 operation = 101;
+}
