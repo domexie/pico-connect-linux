@@ -342,7 +342,14 @@ pub async fn start_server_runtime(
     status: Arc<RwLock<RuntimeState>>,
 ) -> anyhow::Result<RuntimeHandle> {
     // Undo audio default-device switching left behind by a server that exited while streaming.
-    crate::media::audio::recover_audio_routing().await;
+    // The GUI starts this future synchronously. An old session may still own the
+    // routing lock; never hold up discovery indefinitely while restoring audio.
+    if tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        crate::media::audio::recover_audio_routing(),
+    ).await.is_err() {
+        tracing::warn!("audio routing recovery timed out; continuing server startup");
+    }
     vr_hub.set_osc_config(cfg.osc_enabled, cfg.osc_target);
     vr_hub.set_vrcft_mode(cfg.vrcft_output_mode);
     vr_hub.set_vrcft_eye_options(cfg.vrcft_eye_options());

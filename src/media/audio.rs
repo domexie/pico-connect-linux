@@ -17,6 +17,7 @@
 //!     start if the server died while streaming).
 
 use std::os::fd::{AsRawFd, RawFd};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -78,13 +79,25 @@ impl DefaultKind {
             DefaultKind::Source => "source",
         }
     }
+    fn node(self) -> &'static str {
+        match self {
+            DefaultKind::Sink => HEADSET_SPEAKER_NODE,
+            DefaultKind::Source => HEADSET_MIC_NODE,
+        }
+    }
+    fn route(self, routes: &mut Routes) -> &mut DefaultRoute {
+        match self {
+            DefaultKind::Sink => &mut routes.sink,
+            DefaultKind::Source => &mut routes.source,
+        }
+    }
 }
 
 #[derive(Default)]
 struct DefaultRoute {
     refs: u32,
-    /// Previously configured default (`None` = there was no configured default).
-    saved: Option<String>,
+    /// None: no switch to undo. Some(None): restore an unset default (JSON null).
+    saved: Option<Option<String>>,
 }
 
 struct Routes {
@@ -103,56 +116,112 @@ fn routes() -> &'static tokio::sync::Mutex<Routes> {
 }
 
 fn routing_state_path() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Ok(path) = tests::ROUTING_PATH.try_with(Clone::clone) {
+        return path;
+    }
     pico_data_dir().join("audio-routing.json")
 }
 
-fn load_routing_state() -> serde_json::Map<String, serde_json::Value> {
-    std::fs::read(routing_state_path())
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
-}
+type RoutingState = std::collections::BTreeMap<String, Option<String>>;
 
-fn save_routing_state(map: &serde_json::Map<String, serde_json::Value>) {
-    let path = routing_state_path();
-    if map.is_empty() {
-        let _ = std::fs::remove_file(path);
-    } else if let Ok(b) = serde_json::to_vec_pretty(map) {
-        let _ = std::fs::write(path, b);
+fn load_routing_state(path: &Path) -> std::io::Result<RoutingState> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::from),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(RoutingState::new()),
+        Err(e) => Err(e),
     }
+    .inspect_err(|e| warn!(path = %path.display(), "cannot read saved audio defaults: {e}"))
 }
 
-/// Configured default node name from the PipeWire `default` metadata.
-async fn get_configured_default(kind: DefaultKind) -> Option<String> {
+fn save_routing_state(path: &Path, state: &RoutingState) -> std::io::Result<()> {
+    if state.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+    }
+    // Publish both devices together only once the complete snapshot is on disk.
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let file = std::fs::File::create_new(&tmp)?;
+    let result = (|| {
+        serde_json::to_writer_pretty(&file, state)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
+// Never let a stuck PipeWire utility hold the routing mutex or GUI startup.
+// kill_on_drop also covers cancellation during an in-process server restart.
+async fn audio_command(
+    cmd: &mut Command,
+    limit: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    cmd.stdin(Stdio::null()).kill_on_drop(true);
+    tokio::time::timeout(limit, cmd.output())
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "audio helper timed out"))?
+}
+
+async fn metadata(args: &[&str]) -> std::io::Result<std::process::Output> {
+    let mut command = Command::new("pw-metadata");
+    #[cfg(test)]
+    if let Ok(fake) = tests::ROUTING_PATH.try_with(|path| tests::mock_metadata(path)) {
+        command = fake;
+    }
+    let result = audio_command(command.args(args), std::time::Duration::from_millis(800))
+        .await
+        .and_then(|out| {
+            if out.status.success() {
+                Ok(out)
+            } else {
+                Err(std::io::Error::other(format!(
+                    "{}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )))
+            }
+        });
+    if let Err(e) = &result {
+        warn!(
+            ?args,
+            "pw-metadata failed: {e}; preserving audio restore state"
+        );
+    }
+    result
+}
+
+async fn get_configured_default(kind: DefaultKind) -> std::io::Result<Option<String>> {
     get_default_entry(kind.key()).await
 }
 
-/// Node name stored under `key` in the PipeWire `default` metadata.
-async fn get_default_entry(key: &str) -> Option<String> {
-    let out = Command::new("pw-metadata")
-        .args(["-n", "default", "0", key])
-        .output()
-        .await
-        .ok()?;
+async fn get_default_entry(key: &str) -> std::io::Result<Option<String>> {
+    let out = metadata(&["-n", "default", "0", key]).await?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().find(|l| l.contains(&format!("key:'{key}'")))?;
-    let v = line.split("value:'").nth(1)?.split("' type:").next()?;
-    serde_json::from_str::<serde_json::Value>(v)
-        .ok()?
-        .get("name")?
-        .as_str()
-        .map(str::to_string)
+    let Some(line) = text.lines().find(|l| l.contains(&format!("key:'{key}'"))) else {
+        return Ok(None);
+    };
+    let name = line
+        .split("value:'")
+        .nth(1)
+        .and_then(|v| v.split("' type:").next())
+        .and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok())
+        .and_then(|v| v.get("name")?.as_str().map(str::to_owned));
+    name.map(Some)
+        .ok_or_else(|| std::io::Error::other("invalid PipeWire metadata"))
 }
 
-async fn set_configured_default(kind: DefaultKind, name: Option<&str>) {
-    let res = match name {
+async fn set_configured_default(kind: DefaultKind, name: Option<&str>) -> bool {
+    match name {
         Some(n) => {
             let value = serde_json::json!({ "name": n }).to_string();
-            Command::new("pw-metadata")
-                .args(["-n", "default", "0", kind.key(), &value, "Spa:String:JSON"])
-                .output()
+            metadata(&["-n", "default", "0", kind.key(), &value, "Spa:String:JSON"])
                 .await
+                .is_ok()
         }
         None => {
             // Deleting the key makes PipeWire report it with a NULL value, and SteamVR's
@@ -164,74 +233,94 @@ async fn set_configured_default(kind: DefaultKind, name: Option<&str>) {
                     "no previous default to restore and SteamVR is running; leaving it set \
                      (deleting it crashes vrserver)"
                 );
-                return;
+                return false;
             }
-            Command::new("pw-metadata")
-                .args(["-n", "default", "-d", "0", kind.key()])
-                .output()
+            metadata(&["-n", "default", "-d", "0", kind.key()])
                 .await
+                .is_ok()
         }
-    };
-    if let Err(e) = res {
-        warn!(key = kind.key(), "pw-metadata failed: {e}");
     }
 }
 
-/// Make `node` the default output/input while at least one stream holds it.
-async fn acquire_default(kind: DefaultKind, node: &str) {
-    let mut r = routes().lock().await;
-    let route = match kind {
-        DefaultKind::Sink => &mut r.sink,
-        DefaultKind::Source => &mut r.source,
-    };
-    route.refs += 1;
-    if route.refs > 1 {
-        return;
+/// Only a successful acquisition needs a matching release. Otherwise capture the PC default.
+async fn acquire_default(kind: DefaultKind) -> bool {
+    let mut routes = routes().lock().await;
+    let route = kind.route(&mut routes);
+    if route.refs > 0 {
+        route.refs += 1;
+        return true;
     }
-    // Without a configured default, remember the one in use so that restoring never has to
-    // delete the key (see set_configured_default).
-    let prev = match get_configured_default(kind).await.filter(|p| p != node) {
+    let node = kind.node();
+    let Ok(current) = get_configured_default(kind).await else {
+        return false;
+    };
+    if current.as_deref() == Some(node) {
+        // Already selected by the user, or a pending restore. Don't claim a stale file.
+        route.refs = 1;
+        return true;
+    }
+    route.saved = None;
+    // Prefer the effective device over deleting a key (see set_configured_default).
+    let previous = match current {
         Some(p) => Some(p),
-        None => get_default_entry(kind.effective_key()).await,
+        None => match get_default_entry(kind.effective_key()).await {
+            Ok(prev) => prev.filter(|p| p != node),
+            Err(_) => return false,
+        },
     };
-    // Don't save ourselves (e.g. a crashed session left our node configured).
-    route.saved = prev.filter(|p| p != node);
-    let mut state = load_routing_state();
-    state.insert(
-        kind.state_key().to_string(),
-        route
-            .saved
-            .clone()
-            .map(serde_json::Value::String)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    save_routing_state(&state);
-    set_configured_default(kind, Some(node)).await;
+    let path = routing_state_path();
+    let Ok(mut state) = load_routing_state(&path) else {
+        return false;
+    };
+    state.insert(kind.state_key().to_owned(), previous.clone());
+    if let Err(e) = save_routing_state(&path, &state) {
+        warn!(key = kind.key(), path = %path.display(), "cannot save audio defaults: {e}; leaving device unchanged");
+        return false;
+    }
+    route.saved = Some(previous);
+    if !set_configured_default(kind, Some(node)).await {
+        // A timed-out helper may have changed the key before it exited.
+        restore_default(kind, route).await;
+        return false;
+    }
+    route.refs = 1;
     info!(key = kind.key(), node, previous = ?route.saved, "switched default audio device to headset");
+    true
 }
 
-/// Undo `acquire_default` when the last holder stops (only if the user didn't change it meanwhile).
-async fn release_default(kind: DefaultKind, node: &str) {
-    let mut r = routes().lock().await;
-    let route = match kind {
-        DefaultKind::Sink => &mut r.sink,
-        DefaultKind::Source => &mut r.source,
-    };
+async fn release_default(kind: DefaultKind) {
+    let mut routes = routes().lock().await;
+    let route = kind.route(&mut routes);
     if route.refs == 0 {
         return;
     }
     route.refs -= 1;
-    if route.refs > 0 {
+    if route.refs == 0 {
+        restore_default(kind, route).await;
+    }
+}
+
+/// The live snapshot, not a possibly missing or stale file, owns the restore decision.
+async fn restore_default(kind: DefaultKind, route: &mut DefaultRoute) {
+    let Some(saved) = &route.saved else { return };
+    let Ok(current) = get_configured_default(kind).await else {
         return;
+    };
+    if current.as_deref() == Some(kind.node()) {
+        if !set_configured_default(kind, saved.as_deref()).await {
+            return;
+        }
+        info!(key = kind.key(), restored = ?saved, "restored default audio device");
     }
-    if get_configured_default(kind).await.as_deref() == Some(node) {
-        set_configured_default(kind, route.saved.as_deref()).await;
-        info!(key = kind.key(), restored = ?route.saved, "restored default audio device");
-    }
+    // A user-selected device also ends our ownership. Keep the other device's record intact.
     route.saved = None;
-    let mut state = load_routing_state();
-    state.remove(kind.state_key());
-    save_routing_state(&state);
+    let path = routing_state_path();
+    if let Ok(mut state) = load_routing_state(&path)
+        && state.remove(kind.state_key()).is_some()
+        && let Err(e) = save_routing_state(&path, &state)
+    {
+        warn!(key = kind.key(), path = %path.display(), "cannot clear saved audio default: {e}");
+    }
 }
 
 fn vrserver_running() -> bool {
@@ -248,23 +337,26 @@ fn vrserver_running() -> bool {
 /// Restore defaults left switched to the headset devices by a server that exited while
 /// streaming. Call once at startup.
 pub async fn recover_audio_routing() {
-    let state = load_routing_state();
-    if state.is_empty() {
-        return;
-    }
-    for (kind, node) in [
-        (DefaultKind::Sink, HEADSET_SPEAKER_NODE),
-        (DefaultKind::Source, HEADSET_MIC_NODE),
-    ] {
-        let Some(saved) = state.get(kind.state_key()) else {
+    restore_saved_defaults(false).await;
+}
+
+async fn restore_saved_defaults(removing_devices: bool) {
+    let mut routes = routes().lock().await;
+    let mut state = load_routing_state(&routing_state_path()).ok();
+    for kind in [DefaultKind::Sink, DefaultKind::Source] {
+        let route = kind.route(&mut routes);
+        if route.refs != 0 && !removing_devices {
             continue;
-        };
-        if get_configured_default(kind).await.as_deref() == Some(node) {
-            set_configured_default(kind, saved.as_str()).await;
-            info!(key = kind.key(), restored = ?saved.as_str(), "recovered default audio device from a previous session");
         }
+        if route.saved.is_none() {
+            let Some(state) = &mut state else { continue };
+            // Only manual removal may unset a headset default we didn't switch ourselves.
+            route.saved = state
+                .remove(kind.state_key())
+                .or(removing_devices.then_some(None));
+        }
+        restore_default(kind, route).await;
     }
-    save_routing_state(&serde_json::Map::new());
 }
 
 /// `audio-nodes.txt`: the PipeWire node ids of the headset devices, for the SteamVR driver to
@@ -280,7 +372,12 @@ async fn publish_audio_nodes() {
     let mut ids = (0u64, 0u64);
     for _ in 0..20 {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        let Ok(out) = Command::new("pw-dump").output().await else {
+        let Ok(out) = audio_command(
+            &mut Command::new("pw-dump"),
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        else {
             return;
         };
         let Ok(objs) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout) else {
@@ -322,7 +419,11 @@ fn mic_fifo_path() -> std::path::PathBuf {
 
 /// Run `pactl`; stdout on success.
 async fn pactl(args: &[&str]) -> Option<String> {
-    let out = Command::new("pactl").args(args).output().await;
+    let out = audio_command(
+        Command::new("pactl").args(args),
+        std::time::Duration::from_secs(2),
+    )
+    .await;
     match out {
         Ok(o) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).into_owned()),
         Ok(o) => {
@@ -414,16 +515,7 @@ async fn ensure_headset_mic() -> Option<std::path::PathBuf> {
 /// point at them go back to the ones saved when streaming started. Returns how many were removed.
 pub async fn remove_headset_devices() -> usize {
     let _g = devices_lock().lock().await;
-    let state = load_routing_state();
-    for (kind, node) in [
-        (DefaultKind::Sink, HEADSET_SPEAKER_NODE),
-        (DefaultKind::Source, HEADSET_MIC_NODE),
-    ] {
-        if get_configured_default(kind).await.as_deref() == Some(node) {
-            let saved = state.get(kind.state_key()).and_then(|v| v.as_str());
-            set_configured_default(kind, saved).await;
-        }
-    }
+    restore_saved_defaults(true).await;
     let Some(modules) = pactl(&["list", "short", "modules"]).await else {
         return 0;
     };
@@ -555,7 +647,9 @@ pub fn spawn_audio_sender(
     routing: AudioRouting,
 ) {
     tokio::spawn(async move {
-        let headset_sink = !routing.keep_pc_output && ensure_headset_speaker().await;
+        let headset_sink = !routing.keep_pc_output
+            && ensure_headset_speaker().await
+            && acquire_default(DefaultKind::Sink).await;
         let mut cmd = Command::new("pw-cat");
         cmd.args([
             "--record",
@@ -584,12 +678,9 @@ pub fn spawn_audio_sender(
             Ok(mut proc) => {
                 info!(
                     channel = channel.load(Ordering::Relaxed),
-                    headset_only = !routing.keep_pc_output,
+                    headset_only = headset_sink,
                     "started PipeWire desktop audio capture (48kHz s16le 2ch)"
                 );
-                if headset_sink {
-                    acquire_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
-                }
                 tokio::spawn(publish_audio_nodes());
                 let mut stdout = proc.stdout.take().unwrap();
                 let mut buf = vec![0u8; AUDIO_FRAME_BYTES];
@@ -632,12 +723,15 @@ pub fn spawn_audio_sender(
                     reason, "PipeWire desktop audio capture stopped"
                 );
                 if headset_sink {
-                    release_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
+                    release_default(DefaultKind::Sink).await;
                 }
                 let _ = proc.kill().await;
                 let _ = std::fs::remove_file(audio_nodes_path());
             }
             Err(e) => {
+                if headset_sink {
+                    release_default(DefaultKind::Sink).await;
+                }
                 warn!(
                     channel = channel.load(Ordering::Relaxed),
                     "pw-cat unavailable ({e}); audio sender idle"
@@ -683,14 +777,10 @@ pub fn spawn_audio_receiver(
                 None
             }
         };
+        let default_input =
+            fifo.is_some() && !routing.keep_pc_mic && acquire_default(DefaultKind::Source).await;
         if fifo.is_some() {
-            info!(
-                default_input = !routing.keep_pc_mic,
-                "started PICO headset microphone source"
-            );
-            if !routing.keep_pc_mic {
-                acquire_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
-            }
+            info!(default_input, "started PICO headset microphone source");
         }
         let mut mic_bytes: u64 = 0;
         let mut dropped_bytes: u64 = 0;
@@ -755,8 +845,8 @@ pub fn spawn_audio_receiver(
             }
         }
         // The device stays; only the default goes back.
-        if fifo.is_some() && !routing.keep_pc_mic {
-            release_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
+        if default_input {
+            release_default(DefaultKind::Source).await;
         }
         drop(mic_queue);
         drop(fifo);
@@ -770,7 +860,113 @@ pub fn spawn_audio_receiver(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
+    // Scope both the state file and the metadata helper to this task, never the desktop.
+    tokio::task_local! { pub(super) static ROUTING_PATH: std::path::PathBuf; }
+
+    pub(super) fn mock_metadata(path: &Path) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.current_dir(path.parent().unwrap()).args([
+            "-c",
+            r#"
+            case $# in
+                4) read -r value < node || exit 1
+                   printf "key:'%s' value:'%s' type:'Spa:String:JSON'\n" "$4" "$value" ;;
+                6) test ! -f fail && printf '%s\n' "$5" > node ;;
+                *) exit 1 ;;
+            esac"#,
+            "mock-metadata",
+        ]);
+        cmd
+    }
+
+    #[test]
+    fn routing_snapshot_is_atomic_and_rejects_invalid_defaults() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let old = dir.join("previous.json");
+        let mut state = RoutingState::from([("source".to_owned(), None)]);
+        save_routing_state(&path, &state).unwrap();
+        fs::hard_link(&path, &old).unwrap();
+        state.insert("sink".to_owned(), Some("pc".to_owned()));
+        save_routing_state(&path, &state).unwrap();
+        assert_eq!(load_routing_state(&path).unwrap(), state);
+        assert!(!load_routing_state(&old).unwrap().contains_key("sink"));
+        fs::write(&path, r#"{"source":false}"#).unwrap();
+        assert!(load_routing_state(&path).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_switches_and_live_restores_respect_the_users_device() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let node = dir.join("node");
+        let sink = DefaultKind::Sink;
+        let current = async || get_configured_default(sink).await.unwrap().unwrap();
+        fs::write(&node, "{\"name\":\"pc\"}\n").unwrap();
+
+        // Existing snapshot readable, but the sibling temporary name exceeds NAME_MAX.
+        let long = dir.join("x".repeat(240));
+        fs::write(&long, r#"{"sink":"stale"}"#).unwrap();
+        ROUTING_PATH
+            .scope(long, async {
+                assert!(!acquire_default(sink).await);
+                assert_eq!(current().await, "pc");
+                assert!(set_configured_default(sink, Some(sink.node())).await);
+                assert!(acquire_default(sink).await);
+                release_default(sink).await;
+                assert_eq!(current().await, sink.node());
+            })
+            .await;
+
+        let path = dir.join("state.json");
+        ROUTING_PATH
+            .scope(path.clone(), async {
+                assert!(set_configured_default(sink, Some("pc")).await);
+                fs::write(dir.join("fail"), "").unwrap();
+                assert!(!acquire_default(sink).await);
+                assert!(!path.exists());
+                fs::remove_file(dir.join("fail")).unwrap();
+                assert!(acquire_default(sink).await);
+                assert!(acquire_default(sink).await);
+                fs::remove_file(&path).unwrap();
+                release_default(sink).await;
+                assert_eq!(current().await, sink.node());
+                release_default(sink).await;
+                assert_eq!(current().await, "pc");
+
+                assert!(acquire_default(sink).await);
+                fs::write(&path, r#"{"sink":"stale"}"#).unwrap();
+                release_default(sink).await;
+                assert_eq!(current().await, "pc");
+                assert!(acquire_default(sink).await);
+                assert!(set_configured_default(sink, Some("user")).await);
+                release_default(sink).await;
+                assert_eq!(current().await, "user");
+                assert!(!path.exists());
+            })
+            .await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_audio_command_does_not_block_startup() {
+        use std::time::Duration;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            audio_command(Command::new("sleep").arg("10"), Duration::from_millis(50)),
+        )
+        .await
+        .expect("helper must be bounded");
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        let out = audio_command(&mut Command::new("true"), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(out.status.success());
+    }
     #[test]
     fn mic_queue_prefills_then_caps_the_pipe() {
         let mut fds = [0; 2];
