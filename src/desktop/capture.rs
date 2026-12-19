@@ -25,6 +25,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
+use super::{va_control, vaapi};
 use crate::desktop::virtual_display::{PipeWireCrop, PipeWireSource, VirtualDisplayManager};
 use crate::media::dynamic_packet::{
     DynamicExtension, PicoDynamicHeader, PoseHeader, VideoPacketFormat,
@@ -1216,7 +1217,7 @@ fn pick_nvenc_low_latency_props(inspect: &str) -> [&'static str; 2] {
     ]
 }
 
-fn gst_element_available(name: &str) -> bool {
+pub(super) fn gst_element_available(name: &str) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
@@ -1471,6 +1472,33 @@ impl GdpFrames {
     }
 }
 
+#[derive(Clone, Copy)]
+enum GpuEncoder {
+    Nvenc(NvencEncoder),
+    Vaapi(vaapi::Encoder),
+}
+
+impl GpuEncoder {
+    fn element(self) -> &'static str {
+        match self {
+            Self::Nvenc(enc) => enc.element,
+            Self::Vaapi(enc) => enc.element,
+        }
+    }
+}
+
+// VA sets sync=false on fdsink, so its suffix is longer than NVENC's.
+pub(super) fn frame_gpu_output(args: &mut Vec<String>) {
+    let sink = args
+        .iter()
+        .rposition(|arg| arg == "fdsink")
+        .expect("GPU pipeline lacks fdsink");
+    args.splice(
+        sink..sink,
+        ["gdppay", "crc-header=false", "!"].map(String::from),
+    );
+}
+
 /// Low-latency Wayland ScreenCast PipeWire capture & encode pipeline.
 /// - On NVIDIA GPUs with GStreamer `nvcodec`, one `gst-launch-1.0` process encodes with NVENC.
 ///   Preferred: the compositor's DMA-BUF frames are imported as GL textures (`glupload`), converted
@@ -1479,7 +1507,10 @@ impl GdpFrames {
 ///   system-memory frames uploaded with `cudaupload` (scaled by `cudaconvertscale` when NVRTC is
 ///   available, else `videoscale`).
 ///   Either way the encoded size is exactly the size announced to the headset.
-/// - On AMD/Intel/Software or AV1, falls back to kernel-piped `gst-launch-1.0 -> ffmpeg`.
+/// - `PICO_VAAPI_PIPEWIRE=1` opts 8-bit AVC/HEVC on VA-API into DMA-BUF → VA processing
+///   and encoding, retrying system-memory input when needed. `PICO_GNOME_120_TO_90=1`
+///   additionally requests 120 Hz input for 90 fps streams on GNOME Wayland 120 Hz monitors.
+/// - Otherwise falls back to kernel-piped `gst-launch-1.0 -> ffmpeg`.
 ///
 /// Opens a fresh exclusive `OpenPipeWireRemote` FD per launch so multi-display and IDR restarts
 /// never share or corrupt a PipeWire Unix socket.
@@ -1501,16 +1532,21 @@ async fn run_gstreamer_pipewire_capture(
     let mut portal_reopens: u32 = 0;
     let mut reconnect = Reconnect::new();
     let mut import_dmabuf = false;
-    let mut direct_gst_nvenc = if backend == EncoderBackend::Nvenc {
-        nvenc_encoder(cfg.codec)
-    } else {
-        None
+    let mut direct_gst_encoder = match backend {
+        EncoderBackend::Nvenc => nvenc_encoder(cfg.codec).map(GpuEncoder::Nvenc),
+        EncoderBackend::Vaapi => vaapi::Encoder::detect(&cfg).map(GpuEncoder::Vaapi),
+        _ => None,
     };
-    // GPU-resident DMA-BUF -> GL -> NVENC; turned off for this stream if it yields no frames.
-    let mut nv_zero_copy = direct_gst_nvenc.is_some();
-    let mut framed_output =
-        direct_gst_nvenc.is_some_and(|enc| enc.parser.is_some()) && gst_element_available("gdppay");
-    let cuda_scale = direct_gst_nvenc.is_some() && gst_element_available("cudaconvertscale");
+    let mut va_control_enabled = true;
+    // Disable DMA-BUF for this stream if GPU import yields no frames.
+    let mut gpu_zero_copy = direct_gst_encoder.is_some();
+    let mut framed_output = match direct_gst_encoder {
+        Some(GpuEncoder::Nvenc(enc)) => enc.parser.is_some(),
+        Some(GpuEncoder::Vaapi(_)) => true,
+        None => false,
+    } && gst_element_available("gdppay");
+    let cuda_scale = matches!(direct_gst_encoder, Some(GpuEncoder::Nvenc(_)))
+        && gst_element_available("cudaconvertscale");
     // The headset was told this size; the encoder always outputs exactly it.
     let (out_w, out_h) = (cfg.width.max(2) & !1, cfg.height.max(2) & !1);
     let mut hdr_test_frame: Option<std::path::PathBuf> = None;
@@ -1543,11 +1579,19 @@ async fn run_gstreamer_pipewire_capture(
             "stream-properties=props,node.dont-fallback=(boolean)true,node.dont-reconnect=(boolean)true"
                 .to_string();
 
-        // ---- FAST PATH: Single-process GStreamer PipeWire -> CUDA -> NVENC (zero CPU convert/scale!) ----
-        if let Some(encoder) = direct_gst_nvenc {
-            // videocrop works on system memory only, so cropped streams skip the GL path.
+        // ---- FAST PATH: Single-process GStreamer PipeWire -> GPU conversion and encoding ----
+        if let Some(encoder) = direct_gst_encoder {
+            let va = matches!(encoder, GpuEncoder::Vaapi(_));
+            let controlled = !va || va_control_enabled;
+            // videocrop works on system memory only, so cropped streams skip DMA-BUF.
             let crop = pw.crop.filter(|c| !c.is_empty());
-            let zero_copy = nv_zero_copy && crop.is_none();
+            let zero_copy = gpu_zero_copy && crop.is_none();
+            let split_120_90 = va
+                && controlled
+                && zero_copy
+                && cfg.fps == 90
+                && vaapi::request_120_to_90()
+                && !vdisp_mgr.is_virtual(&display_id).await;
             let input = if zero_copy {
                 NvencInput::ZeroCopy
             } else if cuda_scale {
@@ -1581,33 +1625,51 @@ async fn run_gstreamer_pipewire_capture(
                     hdr_meta,
                 )
             } else {
-                nvenc_gst_args(&NvencPipeline {
-                    node_id: pw.node_id,
-                    portal_fd: use_fd,
-                    input,
-                    crop,
-                    width: out_w,
-                    height: out_h,
-                    max_fps: cfg.fps,
-                    bitrate_kbps: cfg.bitrate_kbps,
-                    encoder,
-                })
+                match encoder {
+                    GpuEncoder::Nvenc(encoder) => nvenc_gst_args(&NvencPipeline {
+                        node_id: pw.node_id,
+                        portal_fd: use_fd,
+                        input,
+                        crop,
+                        width: out_w,
+                        height: out_h,
+                        max_fps: cfg.fps,
+                        bitrate_kbps: cfg.bitrate_kbps,
+                        encoder,
+                    }),
+                    GpuEncoder::Vaapi(encoder) => vaapi::Pipeline {
+                        node_id: pw.node_id,
+                        portal_fd: use_fd,
+                        zero_copy,
+                        crop,
+                        width: out_w,
+                        height: out_h,
+                        max_fps: cfg.fps,
+                        split_120_90,
+                        bitrate_kbps: cfg.bitrate_kbps,
+                        encoder,
+                    }
+                    .args(),
+                }
             };
             if framed_output {
                 // The parser already emits whole access units. Preserve the
                 // boundaries across stdout so we can send each AU immediately.
-                let sink = gst_args.len() - 2;
-                gst_args.splice(
-                    sink..sink,
-                    ["gdppay", "crc-header=false", "!"].map(String::from),
-                );
+                frame_gpu_output(&mut gst_args);
             }
             let bitrate_kbps = cfg.bitrate_kbps.clamp(4_000, DESKTOP_UNLOCKED_MAX_KBPS);
 
-            // Our helper instead of gst-launch-1.0: it takes keyframe requests on stdin.
-            let mut gst_cmd = crate::desktop::gst_pipeline::command(&gst_args);
+            // Our helper takes keyframe requests on stdin. VA can retry without it.
+            let mut gst_cmd = if controlled {
+                let mut cmd = crate::desktop::gst_pipeline::command(&gst_args);
+                cmd.stdin(Stdio::piped());
+                cmd
+            } else {
+                let mut cmd = Command::new("gst-launch-1.0");
+                cmd.args(&gst_args);
+                cmd
+            };
             gst_cmd
-                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
@@ -1629,21 +1691,32 @@ async fn run_gstreamer_pipewire_capture(
                 channel = video_channel.load(Ordering::Relaxed),
                 pw_node = pw.node_id,
                 use_portal_fd = use_fd,
-                encoder = encoder.element,
+                encoder = encoder.element(),
                 capture_size = ?pw.capture_size,
                 encoded_size = %format!("{out_w}x{out_h}"),
-                path = input.describe(),
+                path = match encoder {
+                    GpuEncoder::Nvenc(_) => input.describe(),
+                    GpuEncoder::Vaapi(_) if zero_copy => "DMA-BUF -> VA postprocess -> VA-API",
+                    GpuEncoder::Vaapi(_) => "system memory -> VA postprocess -> VA-API",
+                },
+                controlled,
+                split_120_90,
                 framed_output,
                 max_fps = cfg.fps,
                 bitrate_kbps,
-                "starting NVENC desktop stream"
+                "starting GPU desktop stream"
             );
 
             let mut gst_child = match gst_cmd.spawn() {
                 Ok(c) => c,
+                Err(e) if va && controlled => {
+                    warn!(display = %display_id, "VA control helper unavailable ({e}); retrying with gst-launch");
+                    va_control_enabled = false;
+                    continue;
+                }
                 Err(e) => {
-                    warn!(display = %display_id, "gst-launch-1.0 spawn failed ({e}); falling back to FFmpeg");
-                    direct_gst_nvenc = None;
+                    warn!(display = %display_id, "GPU pipeline spawn failed ({e}); falling back to FFmpeg");
+                    direct_gst_encoder = None;
                     continue;
                 }
             };
@@ -1651,8 +1724,17 @@ async fn run_gstreamer_pipewire_capture(
 
             let mut stdout = gst_child.stdout.take().unwrap();
             let mut control = gst_child.stdin.take();
+            let mut recovery =
+                va.then(|| va_control::Recovery::new(controlled, sender.subscribe_resync()));
             if let Some(stderr) = gst_child.stderr.take() {
-                spawn_stderr_drain(stderr, "pipewire-nvenc-gst");
+                spawn_stderr_drain(
+                    stderr,
+                    if va {
+                        "pipewire-vaapi-gst"
+                    } else {
+                        "pipewire-nvenc-gst"
+                    },
+                );
             }
 
             let mut splitter = VideoFrameSplitter::new(cfg.codec);
@@ -1661,9 +1743,16 @@ async fn run_gstreamer_pipewire_capture(
             let mut frames_this_run: u64 = 0;
             let mut restart_for_keyframe = false;
             let mut pacing = FramePacing::default();
+            let startup = tokio::time::sleep(Duration::from_secs(8));
+            tokio::pin!(startup);
 
-            loop {
+            'gpu: loop {
+                let due = recovery.as_ref().and_then(va_control::Recovery::due);
                 tokio::select! {
+                    _ = &mut startup, if va && frames_this_run == 0 => {
+                        warn!(display = %display_id, "VA pipeline timed out before first frame");
+                        break;
+                    }
                     res = stop_rx.changed() => {
                         if res.is_err() || *stop_rx.borrow() {
                             info!(
@@ -1679,7 +1768,12 @@ async fn run_gstreamer_pipewire_capture(
                     Some(()) = keyframe_rx.recv() => {
                         // A newly started encoder already begins with a keyframe. Initial
                         // channel negotiation can arrive while the portal is still starting.
-                        if frames_this_run != 0 && last_kf_restart.elapsed() >= Duration::from_millis(250) {
+                        if frames_this_run == 0 {
+                            continue;
+                        }
+                        if let Some(state) = &mut recovery && controlled {
+                            state.request(Instant::now());
+                        } else if last_kf_restart.elapsed() >= Duration::from_millis(250) {
                             last_kf_restart = Instant::now();
                             let asked = match control.as_mut() {
                                 Some(c) => c.write_all(b"k").await.is_ok(),
@@ -1694,10 +1788,24 @@ async fn run_gstreamer_pipewire_capture(
                             }
                         }
                     }
+                    _ = async {
+                        if let Some(at) = due {
+                            tokio::time::sleep_until(at.into()).await;
+                        }
+                    }, if due.is_some() => {
+                        let stdin = control.as_mut().expect("controlled VA pipeline has a command pipe");
+                        if let Err(e) = stdin.write_all(b"k").await {
+                            warn!(display = %display_id, "VA control pipe failed ({e}); retrying with gst-launch");
+                            va_control_enabled = false;
+                            restart_for_keyframe = true;
+                            break;
+                        }
+                        recovery.as_mut().expect("scheduled VA request").sent(Instant::now());
+                    }
                     res = stdout.read(&mut buf) => {
                         match res {
                             Ok(0) => {
-                                warn!(display = %display_id, encoder = encoder.element, frames = frames_this_run, use_portal_fd = use_fd, "GPU PipeWire stream EOF");
+                                warn!(display = %display_id, encoder = encoder.element(), frames = frames_this_run, use_portal_fd = use_fd, "GPU PipeWire stream EOF");
                                 break;
                             }
                             Ok(n) => {
@@ -1718,21 +1826,41 @@ async fn run_gstreamer_pipewire_capture(
                                         Some(m) => insert_hevc_cll_sei(au, m.max_cll, m.max_fall),
                                         None => au,
                                     };
-                                    let pkt = package_desktop_au(package_type, frame_index, au);
                                     let ch = video_channel.load(Ordering::Relaxed);
-                                    if frames_this_run == 0 {
-                                        info!(
-                                            display = %display_id,
-                                            channel = ch,
-                                            bytes = pkt.len(),
-                                            "first GPU PipeWire desktop video frame transmitted to HMD"
-                                        );
+                                    let mut send = |au| {
+                                        let pkt = package_desktop_au(package_type, frame_index, au);
+                                        let bytes = pkt.len();
+                                        let queued = sender.try_send_video(ch, pkt);
+                                        if frames_this_run == 0 {
+                                            info!(display = %display_id, channel = ch, bytes, queued, "first GPU PipeWire desktop video frame");
+                                        }
+                                        frame_index = frame_index.wrapping_add(1);
+                                        frames_this_run += 1;
+                                        pacing.frame(bytes, &display_id);
+                                        queued
+                                    };
+                                    let Some(state) = &mut recovery else {
+                                        send(au);
+                                        continue;
+                                    };
+                                    let (_, outcome) = state.deliver(cfg.codec, &au, Instant::now(), || send(au.clone()));
+                                    match outcome {
+                                        va_control::Outcome::Recovered(elapsed) => {
+                                            info!(display = %display_id, channel = ch, idr_ms = elapsed.as_millis() as u64, "VA recovery IDR enqueued without restart");
+                                        }
+                                        va_control::Outcome::Timeout => {
+                                            warn!(display = %display_id, "VA ForceKeyUnit timed out while receiving frames; retrying with gst-launch");
+                                            va_control_enabled = false;
+                                            restart_for_keyframe = true;
+                                            break 'gpu;
+                                        }
+                                        va_control::Outcome::Restart => {
+                                            warn!(display = %display_id, "VA stream lost references; restarting for IDR");
+                                            restart_for_keyframe = true;
+                                            break 'gpu;
+                                        }
+                                        va_control::Outcome::Continue => {}
                                     }
-                                    let bytes = pkt.len();
-                                    sender.try_send_video(ch, pkt);
-                                    frame_index = frame_index.wrapping_add(1);
-                                    frames_this_run += 1;
-                                    pacing.frame(bytes, &display_id);
                                 }
                             }
                             Err(e) => {
@@ -1758,8 +1886,8 @@ async fn run_gstreamer_pipewire_capture(
                     continue;
                 }
                 if zero_copy {
-                    warn!(display = %display_id, "zero-copy DMA-BUF -> GL -> NVENC produced 0 frames; retrying with system-memory frames");
-                    nv_zero_copy = false;
+                    warn!(display = %display_id, encoder = encoder.element(), "GPU DMA-BUF capture produced 0 frames; retrying with system-memory frames");
+                    gpu_zero_copy = false;
                     continue;
                 }
                 // Only physical monitors share the re-openable session; re-opening it for a
@@ -1775,8 +1903,8 @@ async fn run_gstreamer_pipewire_capture(
                     skip_portal_fd = true;
                     continue;
                 }
-                warn!(display = %display_id, "direct GStreamer NVENC produced 0 frames; falling back to PipeWire -> FFmpeg");
-                direct_gst_nvenc = None;
+                warn!(display = %display_id, encoder = encoder.element(), "direct GStreamer GPU encoder produced 0 frames; falling back to PipeWire -> FFmpeg");
+                direct_gst_encoder = None;
                 skip_portal_fd = false;
                 continue;
             }

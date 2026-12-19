@@ -7,5 +7,7 @@ mod hyprland;
 mod niri;
 pub mod pch_portal;
 mod pointer;
+mod va_control;
+mod vaapi;
 pub mod virtual_display;
 mod x11_pointer;
