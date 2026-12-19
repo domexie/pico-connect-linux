@@ -999,8 +999,8 @@ impl VirtualInputDevice {
             .get(id)
             .and_then(|o| point_with_bounds(&self.rects, self.bounds, o, x, y));
         let Some((px, py, w, h)) = mapped else {
-            // A stale GNOME monitor ID must not click on the remaining desktop.
-            if super::backend::Gnome::owns_monitor(id) {
+            // A stale monitor ID must not click on the remaining desktop.
+            if super::backend::primary().requires_exact_monitor(id) {
                 return false;
             }
             // Preserve upstream KDE/X11 direct uinput positioning when display_id is

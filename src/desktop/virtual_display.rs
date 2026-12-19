@@ -23,7 +23,7 @@ use tokio::sync::{Mutex, Notify, watch};
 use tracing::{info, warn};
 
 use crate::desktop::display::{
-    LogicalMonitorRect, detect_logical_rects, detect_virtual_output_rects, isolate_virtual_output,
+    LogicalMonitorRect, detect_virtual_output_rects, isolate_virtual_output,
 };
 use crate::desktop::hyprland;
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
@@ -370,19 +370,16 @@ impl VirtualDisplayManager {
             ));
         }
 
-        // After the picker returns, get both identity and geometry from one
-        // current Mutter snapshot. The pre-warm / reopen list can be stale.
+        // Hotplug can invalidate the pre-warm list while the picker is open.
         let backend = super::backend::primary();
-        let (mutter, logical_rects) = tokio::task::spawn_blocking(move || {
-            if backend.name() == "gnome" {
-                (super::backend::Gnome::layout(), HashMap::new())
-            } else {
-                (None, detect_logical_rects())
-            }
-        })
-        .await
-        .unwrap_or_default();
-        let current = mutter.as_ref().map(|layout| layout.displays());
+        let super::backend::ScreenCastMapping {
+            snapshot,
+            logical_rects,
+            outputs: cast_outputs,
+        } = tokio::task::spawn_blocking(move || backend.screencast_mapping())
+            .await
+            .context("querying the screen layout after portal selection")?;
+        let current = snapshot.as_ref().map(|layout| layout.displays());
         let displays = current.as_deref().unwrap_or(displays);
         let physical_displays: Vec<&DisplayInfo> = displays
             .iter()
@@ -393,24 +390,19 @@ impl VirtualDisplayManager {
         let mut first_node = None;
         let mut used_display_ids = std::collections::HashSet::new();
 
+        // A failed refresh must not turn a backend-owned ID into a best guess.
+        // Sessions with only DRM IDs can still use the ordinary fallback.
+        let strict_layout = snapshot.is_some()
+            || physical_displays
+                .iter()
+                .any(|d| backend.requires_exact_monitor(&d.display_id));
+        let exact = cast_outputs.is_some() || strict_layout;
+        let cast_outputs = cast_outputs.unwrap_or_default();
+
         // Check whether KDE granted a single combined workspace stream covering all physical monitors
         // (e.g. `pos=None, size=Some((3000, 1920))`). If so, automatically compute per-monitor
         // `videocrop` rectangles so each display renders ONLY its own monitor with zero squishing!
         let mut mapped_via_workspace_crop = false;
-        // Backends that know which output each ScreenCast stream shows (niri) map streams
-        // exactly; others (KDE) match by position/size and may crop a combined workspace stream.
-        let cast_outputs = tokio::task::spawn_blocking(move || backend.screencast_outputs())
-            .await
-            .ok()
-            .flatten();
-        // A temporary query failure cannot turn existing Mutter IDs into
-        // guesses. Keep the legacy path for a session using only DRM.
-        let use_mutter = mutter.is_some()
-            || physical_displays
-                .iter()
-                .any(|d| super::backend::Gnome::owns_monitor(&d.display_id));
-        let exact = cast_outputs.is_some() || use_mutter;
-        let cast_outputs = cast_outputs.unwrap_or_default();
         if !exact && streams.len() == 1 && logical_rects.len() > 1 {
             let s = &streams[0];
             if s.position().is_none()
@@ -508,10 +500,8 @@ impl VirtualDisplayManager {
                     "portal granted physical monitor PipeWire stream"
                 );
 
-                // Match to DisplayInfo by exact logical (x, y) from kscreen-doctor first,
-                // falling back to DisplayInfo origin or orientation if pos is None.
-                let best = if use_mutter {
-                    mutter.as_ref().and_then(|layout| {
+                let best = if strict_layout {
+                    snapshot.as_ref().and_then(|layout| {
                         let id = layout.stream_id(pos, size)?;
                         physical_displays
                             .iter()

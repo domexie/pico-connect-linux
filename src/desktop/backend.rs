@@ -16,6 +16,19 @@ use super::display::{self, LogicalMonitorRect};
 use super::{gnome, hyprland, niri};
 use crate::proto::ps_rpc::pico_connect::DisplayInfo;
 
+/// Physical screens and portal matching must refer to the same post-picker snapshot.
+pub trait ScreenCastLayout: Send + Sync {
+    fn displays(&self) -> Vec<DisplayInfo>;
+    fn stream_id(&self, position: Option<(i32, i32)>, size: Option<(i32, i32)>) -> Option<String>;
+}
+
+#[derive(Default)]
+pub struct ScreenCastMapping {
+    pub snapshot: Option<Box<dyn ScreenCastLayout>>,
+    pub logical_rects: HashMap<String, LogicalMonitorRect>,
+    pub outputs: Option<HashMap<u32, String>>,
+}
+
 pub trait DesktopBackend: Send + Sync {
     fn name(&self) -> &'static str;
 
@@ -25,6 +38,21 @@ pub trait DesktopBackend: Send + Sync {
     /// Logical monitor rectangles (compositor coordinates) keyed by output name.
     fn logical_rects(&self) -> HashMap<String, LogicalMonitorRect> {
         HashMap::new()
+    }
+
+    /// A missing output for an identity owned by this backend must not be guessed.
+    fn requires_exact_monitor(&self, _id: &str) -> bool {
+        false
+    }
+
+    /// Read the portal mapping once after the picker closes. Backends with a
+    /// single layout snapshot can resolve both identity and geometry from it.
+    fn screencast_mapping(&self) -> ScreenCastMapping {
+        ScreenCastMapping {
+            logical_rects: self.logical_rects(),
+            outputs: self.screencast_outputs(),
+            ..Default::default()
+        }
     }
 
     /// Apply the physical displays' origins to the OS. `None` = this backend can't, try the next.
@@ -53,6 +81,36 @@ pub trait DesktopBackend: Send + Sync {
     /// compositor-native capture/touch paths that must rotate frames themselves.
     fn output_transform(&self, _output: &str) -> Option<String> {
         None
+    }
+}
+
+// GNOME may use the generic KScreen → XRandR → DRM chain. Check the session,
+// not the display detection tool, and preserve Plasma in mixed environments.
+fn is_gnome_wayland(desktop: &str, session: &str, has_display: bool) -> bool {
+    let mut names = desktop.split(':').map(str::trim);
+    (session.eq_ignore_ascii_case("wayland") || (session.is_empty() && has_display))
+        && names.clone().any(|n| n.eq_ignore_ascii_case("gnome"))
+        && !names.any(|n| n.eq_ignore_ascii_case("kde") || n.eq_ignore_ascii_case("plasma"))
+}
+
+#[test]
+fn only_gnome_wayland_enables_session_capabilities() {
+    assert!(is_gnome_wayland("ubuntu:GNOME", "wayland", false));
+    assert!(is_gnome_wayland(" gnome :GNOME-Classic", "", true));
+    assert!(!is_gnome_wayland("GNOME", "x11", true));
+    assert!(!is_gnome_wayland("GNOME", "", false));
+    for desktop in [
+        "KDE",
+        "KDE:Plasma",
+        "Plasma:GNOME",
+        "GNOME:KDE",
+        "GNOME-Classic",
+        "notGNOME",
+        "GNOME-like",
+        "niri",
+        "",
+    ] {
+        assert!(!is_gnome_wayland(desktop, "wayland", true));
     }
 }
 
@@ -99,11 +157,7 @@ impl DesktopBackend for Niri {
 pub struct Gnome;
 
 impl Gnome {
-    pub(super) fn owns_monitor(id: &str) -> bool {
-        primary().name() == "gnome" && gnome::is_monitor_id(id)
-    }
-
-    pub(super) fn layout() -> Option<gnome::Layout> {
+    fn layout() -> Option<gnome::Layout> {
         match gnome::Layout::query() {
             Ok(layout) => Some(layout),
             Err(e) => {
@@ -120,6 +174,15 @@ impl DesktopBackend for Gnome {
     }
     fn detect_displays(&self) -> Option<Vec<DisplayInfo>> {
         Self::layout().map(|layout| layout.displays())
+    }
+    fn requires_exact_monitor(&self, id: &str) -> bool {
+        gnome::is_monitor_id(id)
+    }
+    fn screencast_mapping(&self) -> ScreenCastMapping {
+        ScreenCastMapping {
+            snapshot: Self::layout().map(|layout| Box::new(layout) as Box<dyn ScreenCastLayout>),
+            ..Default::default()
+        }
     }
     fn logical_rects(&self) -> HashMap<String, LogicalMonitorRect> {
         Self::layout()
@@ -216,13 +279,7 @@ fn default_chain(
     session: &str,
     has_wayland: bool,
 ) -> Vec<&'static dyn DesktopBackend> {
-    let is = |name: &str| {
-        desktop
-            .split(':')
-            .any(|part| part.trim().eq_ignore_ascii_case(name))
-    };
-    let wayland = session.eq_ignore_ascii_case("wayland") || (session.is_empty() && has_wayland);
-    if wayland && is("GNOME") && !is("KDE") && !is("Plasma") {
+    if is_gnome_wayland(desktop, session, has_wayland) {
         vec![&Gnome, &Drm]
     } else {
         vec![&KScreen, &Xrandr, &Drm]
@@ -278,6 +335,19 @@ mod tests {
                     "{desktop}:{session}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn only_the_owning_backend_rejects_stale_monitor_fallbacks() {
+        let id = (1_u64 << 30).to_string();
+        let backend = default_chain("ubuntu:GNOME", "wayland", true)[0];
+        assert!(backend.requires_exact_monitor(&id));
+        for other in ["", "1", "1001"] {
+            assert!(!backend.requires_exact_monitor(other));
+        }
+        for backend in default_chain("GNOME:KDE", "wayland", true) {
+            assert!(!backend.requires_exact_monitor(&id));
         }
     }
 

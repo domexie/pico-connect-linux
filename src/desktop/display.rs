@@ -73,9 +73,8 @@ pub fn fill_missing_display_rects(
         if rects.contains_key(&d.display_name) {
             continue;
         }
-        // A missing Mutter connector has gone away. Never let its old ID
-        // claim the rect of a newly plugged-in (possibly unshared) monitor.
-        if super::backend::Gnome::owns_monitor(&d.display_id) {
+        // Never let a stale ID claim a new, possibly unshared monitor.
+        if super::backend::primary().requires_exact_monitor(&d.display_id) {
             continue;
         }
         if let Some(&(_, rect)) = recorded.get(&d.display_name) {

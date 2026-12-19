@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::backend::ScreenCastLayout;
 use super::display::LogicalMonitorRect;
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
 
@@ -175,8 +176,10 @@ impl Layout {
             logical_layout,
         })
     }
+}
 
-    pub(super) fn displays(&self) -> Vec<DisplayInfo> {
+impl ScreenCastLayout for Layout {
+    fn displays(&self) -> Vec<DisplayInfo> {
         // Mirrors share a logical primary; choose just one physical connector.
         let physical = self
             .outputs
@@ -227,11 +230,7 @@ impl Layout {
 
     /// The picker may stay open across a hotplug. A grant refers to Mutter's
     /// logical output, never the nearest connector in an older display list.
-    pub(super) fn stream_id(
-        &self,
-        position: Option<(i32, i32)>,
-        size: Option<(i32, i32)>,
-    ) -> Option<String> {
+    fn stream_id(&self, position: Option<(i32, i32)>, size: Option<(i32, i32)>) -> Option<String> {
         let mut matches = self.outputs.values().filter(|output| {
             let r = output.rect;
             position.is_none_or(|pos| pos == (r.x, r.y))
@@ -248,7 +247,9 @@ impl Layout {
         }
         Some(first.id?.to_string())
     }
+}
 
+impl Layout {
     pub(super) fn rects(&self) -> HashMap<String, LogicalMonitorRect> {
         self.outputs
             .iter()
