@@ -50,6 +50,8 @@ enum CaptureArg {
     Auto,
     X11,
     Pipewire,
+    /// Experimental GNOME Wayland single eDP scanout (VA-API, pkexec). Falls back to PipeWire.
+    Kms,
     Screencopy,
     Test,
 }
@@ -383,6 +385,7 @@ async fn main() -> anyhow::Result<()> {
             CaptureArg::X11 => CaptureSource::X11,
             CaptureArg::Screencopy => CaptureSource::Screencopy,
             CaptureArg::Pipewire => CaptureSource::PipeWire,
+            CaptureArg::Kms => CaptureSource::Kms,
             CaptureArg::Test => CaptureSource::TestPattern,
         },
         desktop_fps: args.desktop_fps,

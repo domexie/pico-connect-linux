@@ -57,7 +57,7 @@
             makeWrapper
           ];
 
-          buildInputs = guiLibs ++ (with pkgs'; [
+          buildInputs = guiLibs ++ runtime.kmsLibs ++ (with pkgs'; [
             openvr
             vulkan-headers
             libusb1
@@ -97,7 +97,7 @@
           };
         };
 
-      inherit (import ./nix/runtime.nix { inherit pkgs; }) guiLibs;
+      inherit (import ./nix/runtime.nix { inherit pkgs; }) guiLibs kmsLibs;
       mkDevShell = extraLibs: pkgs.mkShell {
         packages = with pkgs; [
           rustc
@@ -121,9 +121,10 @@
           gst_all_1.gst-plugins-ugly
           gst_all_1.gst-libav
           libusb1
+          libgbm # Hardware-gated KMS tests still link GBM.
           noto-fonts-cjk-sans-static
           wqy_microhei
-        ] ++ guiLibs;
+        ] ++ guiLibs ++ kmsLibs;
 
         PROTOC = "${pkgs.protobuf}/bin/protoc";
         OPENVR_INCLUDE = "${pkgs.openvr}/include/openvr";

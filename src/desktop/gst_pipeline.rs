@@ -38,6 +38,7 @@ fn run(args: Vec<String>) -> Result<()> {
         .skip_while(|a| a.starts_with('-'))
         .collect();
     let pipeline = gst::parse::launchv(&desc).context("parse pipeline")?;
+    super::kms_client::attach(&pipeline)?;
     let bus = pipeline.bus().context("pipeline has no bus")?;
     pipeline
         .set_state(gst::State::Playing)

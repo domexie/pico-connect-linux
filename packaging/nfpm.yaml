@@ -31,6 +31,9 @@ contents:
   - src: ${STAGE}/bin/pico-connect-gui
     dst: /usr/bin/pico-connect-gui
     file_info: { mode: 0755 }
+  - src: ${STAGE}/bin/pico-kms-helper
+    dst: /usr/bin/pico-kms-helper
+    file_info: { mode: 0755 }
   # Found by the binaries at ../lib/pico-connect-linux and copied into SteamVR's driver dir.
   - src: ${STAGE}/lib/pico-connect-linux/driver_pico_linux.so
     dst: /usr/lib/pico-connect-linux/driver_pico_linux.so
@@ -62,6 +65,10 @@ overrides:
       - libstdc++6
       - libgstreamer1.0-0
       - libgstreamer-plugins-base1.0-0
+      - libva2
+      - libva-drm2
+      - libdrm2
+      - libsystemd0
       - gstreamer1.0-plugins-base
       - gstreamer1.0-plugins-good
       - gstreamer1.0-plugins-bad
@@ -83,6 +90,7 @@ overrides:
       - bubblewrap
       - fonts-noto-cjk
     suggests:
+      - pkexec | policykit-1
       - wf-recorder
       - steam
   # One .rpm for Fedora (incl. Atomic/Bazzite via rpm-ostree) and openSUSE: libraries by soname,
@@ -91,6 +99,11 @@ overrides:
     depends:
       - libgstreamer-1.0.so.0()(64bit)
       - libgstvideo-1.0.so.0()(64bit)
+      - libgstallocators-1.0.so.0()(64bit)
+      - libva.so.2()(64bit)
+      - libva-drm.so.2()(64bit)
+      - libdrm.so.2()(64bit)
+      - libsystemd.so.0()(64bit)
       - (gstreamer1-plugins-base or gstreamer-plugins-base)
       - (gstreamer1-plugins-good or gstreamer-plugins-good)
       # Both ship nvcodec (NVENC, CUDA upload/scaling).
@@ -114,11 +127,15 @@ overrides:
       - bubblewrap
       - (google-noto-sans-cjk-fonts or noto-sans-cjk-fonts)
     suggests:
+      - /usr/bin/pkexec
       - wf-recorder
   archlinux:
     depends:
       - glibc
       - gcc-libs
+      - libva
+      - libdrm
+      - systemd-libs
       - gstreamer
       - gst-plugins-base
       - gst-plugins-base-libs
@@ -141,6 +158,7 @@ overrides:
     recommends:
       - bubblewrap
       - noto-fonts-cjk
+      - polkit
       - wf-recorder
 
 rpm:

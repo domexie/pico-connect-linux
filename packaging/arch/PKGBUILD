@@ -9,12 +9,13 @@ arch=('x86_64')
 url='https://github.com/xkeyC/pico-connect-linux'
 license=('AGPL-3.0-or-later')
 depends=(
-  glibc gcc-libs
+  glibc gcc-libs libva libdrm systemd-libs
   gstreamer gst-plugins-base gst-plugins-base-libs gst-plugins-good gst-plugins-bad gst-plugin-pipewire
   libxkbcommon vulkan-icd-loader wayland libx11 libxcursor libxi libxrandr libglvnd
   pipewire ffmpeg libpulse xdg-utils procps-ng
 )
 optdepends=(
+  'polkit: authentication for optional KMS capture'
   'bubblewrap: sandboxed screen capture helper'
   'wf-recorder: wlroots screen capture fallback'
   'noto-fonts-cjk: Chinese UI text'
@@ -30,6 +31,10 @@ sha256sums=('66c0339f627666837d6e476a00730fdcf7ba7fe2deef080a3c9b5a1b9db0c60f')
 package() {
   cd "pico-connect-linux-${pkgver}-x86_64"
   install -Dm755 -t "${pkgdir}/usr/bin" bin/pico-connect-linux bin/pico-connect-gui
+  # The pinned pre-KMS release lacks this binary.
+  if [[ -f bin/pico-kms-helper ]]; then
+    install -Dm755 -t "${pkgdir}/usr/bin" bin/pico-kms-helper
+  fi
   install -Dm755 -t "${pkgdir}/usr/lib/pico-connect-linux" lib/pico-connect-linux/*.so
   install -Dm644 -t "${pkgdir}/usr/lib/udev/rules.d" lib/udev/rules.d/*.rules
   install -Dm644 -t "${pkgdir}/usr/lib/modules-load.d" lib/modules-load.d/*.conf

@@ -19,7 +19,8 @@ use ashpd::desktop::screencast::{
     StartCastOptions,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
-use tokio::sync::{Mutex, Notify, watch};
+use futures_util::StreamExt;
+use tokio::sync::{Mutex, Notify, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::desktop::display::{
@@ -52,6 +53,93 @@ pub struct PipeWireSource {
     pub crop: Option<PipeWireCrop>,
     /// Native (or post-crop) pixel dimensions `(width, height)` of this stream if known.
     pub capture_size: Option<(u32, u32)>,
+    /// Only available for a monitored, explicitly requested physical source.
+    pub(crate) kms_grant: Option<KmsGrant>,
+}
+
+/// A capability for one ScreenCast session, never a display or PipeWire node id:
+/// either id may be reused immediately after a new selection. Retrying capture
+/// must not start a second authentication dialog for the same grant.
+#[derive(Clone)]
+pub(crate) struct KmsGrant {
+    attempted: Arc<AtomicBool>,
+    closed: watch::Receiver<bool>,
+}
+
+impl KmsGrant {
+    pub(crate) fn try_claim(&self) -> bool {
+        !self.attempted.swap(true, Ordering::AcqRel) && !self.is_revoked()
+    }
+
+    pub(crate) fn is_revoked(&self) -> bool {
+        *self.closed.borrow() || self.closed.has_changed().is_err()
+    }
+
+    pub(crate) async fn revoked(&self) {
+        let _ = self.closed.clone().wait_for(|closed| *closed).await;
+    }
+}
+
+/// The manager and the Closed listener each hold one end. Losing either
+/// immediately invalidates all current and future consumers of this generation.
+#[derive(Clone)]
+struct KmsBinding {
+    grant: KmsGrant,
+    close: watch::Sender<bool>,
+}
+
+impl Drop for KmsBinding {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
+impl KmsBinding {
+    fn new() -> Self {
+        let (close, closed) = watch::channel(false);
+        Self {
+            grant: KmsGrant {
+                attempted: Arc::default(),
+                closed,
+            },
+            close,
+        }
+    }
+
+    fn revoke(&self) {
+        self.close.send_replace(true);
+    }
+
+    async fn subscribe(session: Arc<Session<Screencast>>) -> Option<Self> {
+        let binding = Self::new();
+        let listener = binding.clone();
+        let (ready, subscribed) = oneshot::channel();
+        tokio::spawn(async move {
+            let closed = match session.receive_closed().await {
+                Ok(closed) => closed,
+                Err(e) => {
+                    warn!("cannot watch ScreenCast Session.Closed: {e}; using PipeWire");
+                    return;
+                }
+            };
+            if ready.send(()).is_err() {
+                return;
+            }
+            tokio::pin!(closed);
+            tokio::select! {
+                // A terminated signal stream also invalidates the grant.
+                _ = closed.next() => {
+                    listener.revoke();
+                    info!("physical ScreenCast session ended; revoked KMS");
+                },
+                _ = listener.grant.revoked() => {}
+            }
+        });
+        // Subscribe BEFORE OpenPipeWireRemote. If the session already closed,
+        // that request must fail; from then on, the signal cannot be missed.
+        subscribed.await.ok()?;
+        Some(binding)
+    }
 }
 
 pub struct ActiveVirtualDisplay {
@@ -70,8 +158,10 @@ pub struct ActiveVirtualDisplay {
 type NodeMapping = (u32, Option<PipeWireCrop>, Option<(u32, u32)>);
 
 struct PhysicalPortalState {
-    proxy: Screencast,
-    session: Session<Screencast>,
+    proxy: Arc<Screencast>,
+    session: Arc<Session<Screencast>>,
+    single_monitor: bool,
+    kms: Option<KmsBinding>,
     /// Mapped `display_id` -> `(PipeWire node_id, optional workspace crop, native/cropped size)`.
     nodes: HashMap<String, NodeMapping>,
     /// Legacy fallback for compositors without an exact per-monitor mapping (never used when
@@ -79,6 +169,14 @@ struct PhysicalPortalState {
     fallback_node: Option<u32>,
     /// Displays the session was opened for (to re-open it when its streams end).
     displays: Vec<DisplayInfo>,
+}
+
+impl PhysicalPortalState {
+    fn revoked(&self) -> bool {
+        self.kms
+            .as_ref()
+            .is_some_and(|binding| binding.grant.is_revoked())
+    }
 }
 
 #[derive(Clone)]
@@ -594,8 +692,10 @@ impl VirtualDisplayManager {
             first_node
         };
         Ok(PhysicalPortalState {
-            proxy,
-            session,
+            proxy: Arc::new(proxy),
+            session: Arc::new(session),
+            single_monitor: streams.len() == 1 && physical_displays.len() == 1,
+            kms: None,
             nodes,
             fallback_node,
             displays: displays.to_vec(),
@@ -703,7 +803,7 @@ impl VirtualDisplayManager {
         {
             return Some(v.pipewire_node_id);
         }
-        if let Some(phys) = self.physical.lock().await.as_ref() {
+        if let Some(phys) = self.physical.lock().await.as_ref().filter(|p| !p.revoked()) {
             if let Some(&(nid, _, _)) = phys.nodes.get(display_id) {
                 return Some(nid);
             }
@@ -731,6 +831,7 @@ impl VirtualDisplayManager {
             }
         }
         if let Some(phys) = self.physical.lock().await.as_ref()
+            && !phys.revoked()
             && let Some(&(_, _, cap_sz)) = phys.nodes.get(display_id)
         {
             return cap_sz;
@@ -742,6 +843,16 @@ impl VirtualDisplayManager {
     /// virtual or physical display so each `gst-launch-1.0 pipewiresrc` process has its own
     /// independent PipeWire client connection (safe for multi-display & IDR restarts!).
     pub async fn open_pipewire_source(&self, display_id: &str) -> Option<PipeWireSource> {
+        self.open_source(display_id, false).await
+    }
+
+    /// Request an optional KMS grant alongside the live PipeWire fallback. A
+    /// failed open must not restore a session the user may just have ended.
+    pub(crate) async fn open_kms_source(&self, display_id: &str) -> Option<PipeWireSource> {
+        self.open_source(display_id, true).await
+    }
+
+    async fn open_source(&self, display_id: &str, kms: bool) -> Option<PipeWireSource> {
         {
             let map = self.inner.lock().await;
             if let Some(v) = map.get(display_id)
@@ -765,39 +876,61 @@ impl VirtualDisplayManager {
                     pw_fd,
                     crop: None,
                     capture_size,
+                    kms_grant: None,
                 });
             }
         }
         for attempt in 0..2 {
-            {
-                let guard = self.physical.lock().await;
-                let phys = guard.as_ref()?;
-                let (nid, crop, capture_size) = phys
+            // Do not hold the manager lock across OpenPipeWireRemote: reselection
+            // must be able to revoke active capture even while another open stalls.
+            let (proxy, session, (node_id, crop, capture_size)) = {
+                let mut guard = self.physical.lock().await;
+                let phys = guard.as_mut()?;
+                let mapping = phys
                     .nodes
                     .get(display_id)
                     .copied()
                     .or_else(|| phys.fallback_node.map(|n| (n, None, None)))?;
-                match phys
-                    .proxy
-                    .open_pipe_wire_remote(&phys.session, OpenPipeWireRemoteOptions::default())
-                    .await
+                if kms
+                    && phys.single_monitor
+                    && phys.fallback_node.is_none()
+                    && mapping.1.is_none()
+                    && phys.kms.is_none()
                 {
-                    Ok(fd) => {
-                        return Some(PipeWireSource {
-                            node_id: nid,
-                            pw_fd: Some(fd),
-                            crop,
-                            capture_size,
-                        });
-                    }
-                    Err(e) => {
-                        // The session is gone (its node ids may now belong to unrelated PipeWire
-                        // objects): never hand out a stale node id without the portal fd.
-                        warn!(display = %display_id, attempt, "ScreenCast portal remote unavailable: {e}");
+                    phys.kms = KmsBinding::subscribe(phys.session.clone()).await;
+                }
+                if phys.revoked() {
+                    return None;
+                }
+                (phys.proxy.clone(), phys.session.clone(), mapping)
+            };
+            let remote = proxy
+                .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
+                .await;
+            let guard = self.physical.lock().await;
+            let phys = guard.as_ref()?;
+            if !Arc::ptr_eq(&session, &phys.session) || phys.revoked() {
+                return None;
+            }
+            match remote {
+                Ok(fd) => {
+                    return Some(PipeWireSource {
+                        node_id,
+                        pw_fd: Some(fd),
+                        crop,
+                        capture_size,
+                        kms_grant: phys.kms.as_ref().filter(|_| kms).map(|b| b.grant.clone()),
+                    });
+                }
+                Err(e) => {
+                    warn!(display = %display_id, attempt, "ScreenCast portal remote unavailable: {e}");
+                    if let Some(binding) = &phys.kms {
+                        binding.revoke();
                     }
                 }
             }
-            if attempt == 0 && !self.reopen_physical().await {
+            drop(guard);
+            if kms || attempt != 0 || !self.reopen_physical().await {
                 break;
             }
         }
@@ -829,25 +962,51 @@ impl VirtualDisplayManager {
 
     /// Show the ScreenCast monitor dialog again (ignoring the saved choice) so the user can
     /// change which monitors are shared. Returns the shared display ids. If the dialog is
-    /// cancelled the previous choice is restored.
+    /// cancelled the previous choice is restored for ordinary PipeWire only.
     pub async fn reselect_physical_monitors(
         &self,
         displays: Vec<DisplayInfo>,
     ) -> Result<Vec<String>> {
-        if let Some(old) = self.physical.lock().await.take() {
-            let _ = old.session.close().await;
+        let (old, was_kms) = {
+            let mut guard = self.physical.lock().await;
+            if let Some(phys) = guard.as_ref()
+                && let Some(binding) = &phys.kms
+            {
+                // Revoke synchronously, before waiting for the portal. Keep a
+                // tombstone so a headset retry cannot restore the old choice.
+                binding.revoke();
+                (Some(phys.session.clone()), true)
+            } else {
+                (guard.take().map(|p| p.session), false)
+            }
+        };
+        if let Some(session) = &old {
+            let _ = session.close().await;
         }
         match Self::open_physical_portal(&displays, true).await {
             Ok(state) => {
+                let mut guard = self.physical.lock().await;
+                if was_kms
+                    && !guard
+                        .as_ref()
+                        .zip(old.as_ref())
+                        .is_some_and(|(p, old)| Arc::ptr_eq(&p.session, old))
+                {
+                    drop(guard);
+                    let _ = state.session.close().await;
+                    anyhow::bail!("ScreenCast selection superseded");
+                }
                 info!(mapped = ?state.nodes, "Wayland ScreenCast physical monitors re-selected");
                 self.publish_shared(&state);
                 let mut ids: Vec<String> = state.nodes.keys().cloned().collect();
                 ids.sort();
-                *self.physical.lock().await = Some(state);
+                *guard = Some(state);
                 Ok(ids)
             }
             Err(e) => {
-                self.ensure_physical_monitors(&displays).await;
+                if !was_kms {
+                    self.ensure_physical_monitors(&displays).await;
+                }
                 Err(e)
             }
         }
@@ -857,7 +1016,15 @@ impl VirtualDisplayManager {
     /// disabled/enabled or KWin restarts the stream) and open a new one with the saved restore
     /// token. Returns whether a session is active afterwards.
     pub async fn reopen_physical(&self) -> bool {
-        let old = self.physical.lock().await.take();
+        let old = {
+            let mut guard = self.physical.lock().await;
+            // Once bound, all retries (including a PipeWire fallback) must
+            // stay within this grant. Only an explicit selection replaces it.
+            if guard.as_ref().is_some_and(|p| p.kms.is_some()) {
+                return false;
+            }
+            guard.take()
+        };
         let Some(old) = old else {
             return false;
         };
@@ -870,7 +1037,9 @@ impl VirtualDisplayManager {
 
     /// Close all active virtual displays and their Wayland ScreenCast portal sessions.
     pub async fn close_all(&self) {
-        if let Some(phys) = self.physical.lock().await.take() {
+        let physical = self.physical.lock().await.take();
+        if let Some(phys) = physical {
+            drop(phys.kms);
             let _ = phys.session.close().await;
             info!("closed physical monitor ScreenCast portal session");
         }
@@ -931,4 +1100,45 @@ async fn new_layout_output(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn kms_listener_closure_revokes_waiters_and_late_retries() {
+        let owner = KmsBinding::new();
+        let listener = owner.clone();
+        let grant = owner.grant.clone();
+        let retry = grant.clone();
+        assert!(grant.try_claim());
+        assert!(!retry.try_claim());
+        assert!(!retry.is_revoked()); // same-grant PipeWire fallback is valid
+        let wait = grant.revoked();
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        drop(listener); // Closed, EOF, or lost listener
+        assert!(futures_util::poll!(&mut wait).is_ready());
+        assert!(retry.is_revoked());
+        assert!(futures_util::poll!(std::pin::pin!(retry.revoked())).is_ready());
+    }
+
+    #[test]
+    fn kms_reselection_isolates_late_closed_and_resets_attempt() {
+        let old = KmsBinding::new();
+        let listener = old.clone();
+        let pending = old.grant.clone();
+        old.revoke(); // before the portal dialog or close call
+        assert!(!pending.try_claim());
+        let replacement = KmsBinding::new();
+        drop(old);
+        drop(listener);
+        assert!(pending.is_revoked());
+        assert!(replacement.grant.try_claim());
+        assert!(!replacement.grant.try_claim());
+        let active = replacement.grant.clone();
+        drop(replacement);
+        assert!(active.is_revoked());
+    }
 }

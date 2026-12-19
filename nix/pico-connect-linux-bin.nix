@@ -43,7 +43,7 @@ stdenv.mkDerivation (finalAttrs: {
     gst_all_1.gstreamer
     gst_all_1.gst-plugins-base
     libxkbcommon
-  ];
+  ] ++ runtime.kmsLibs;
 
   dontConfigure = true;
   dontBuild = true;
@@ -52,6 +52,10 @@ stdenv.mkDerivation (finalAttrs: {
     runHook preInstall
 
     install -Dm755 -t $out/bin bin/pico-connect-linux bin/pico-connect-gui
+    # Older pinned tarballs predate optional KMS capture.
+    if [ -f bin/pico-kms-helper ]; then
+      install -Dm755 -t $out/bin bin/pico-kms-helper
+    fi
     install -Dm755 -t $out/lib/pico-connect-linux lib/pico-connect-linux/*.so
     # services.udev.packages = [ this ] picks these up.
     install -Dm644 -t $out/lib/udev/rules.d lib/udev/rules.d/*.rules

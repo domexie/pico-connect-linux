@@ -13,6 +13,7 @@
 //! `PicoDynamicPacket` (`kDynamic = 3`), or `kRaw = 0` and transmitted over the allocated
 //! PICO Connect video channel.
 
+mod kms;
 use std::os::fd::AsRawFd;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -142,7 +143,7 @@ fn prefer_screencopy() -> bool {
 
 pub(crate) fn needs_physical_portal(source: CaptureSource) -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && (source == CaptureSource::PipeWire
+        && (matches!(source, CaptureSource::PipeWire | CaptureSource::Kms)
             || (source == CaptureSource::Auto && !prefer_screencopy()))
 }
 
@@ -376,10 +377,39 @@ pub fn spawn_desktop_video_streamer(
     package_type: impl Into<VideoPacketFormat>,
     capture_source: CaptureSource,
     vdisp_mgr: VirtualDisplayManager,
+    cfg: VideoEncoderConfig,
+    sender: PeerSender,
+    keyframe_rx: mpsc::Receiver<()>,
+    stop_rx: watch::Receiver<bool>,
+) {
+    spawn_desktop_video_with_cursor(
+        display_id,
+        physical_output,
+        video_channel,
+        package_type,
+        capture_source,
+        vdisp_mgr,
+        cfg,
+        sender,
+        keyframe_rx,
+        stop_rx,
+        Default::default(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_desktop_video_with_cursor(
+    display_id: String,
+    physical_output: Option<String>,
+    video_channel: Arc<AtomicU8>,
+    package_type: impl Into<VideoPacketFormat>,
+    capture_source: CaptureSource,
+    vdisp_mgr: VirtualDisplayManager,
     mut cfg: VideoEncoderConfig,
     sender: PeerSender,
     mut keyframe_rx: mpsc::Receiver<()>,
     mut stop_rx: watch::Receiver<bool>,
+    cursor: super::cursor::Link,
 ) {
     let package_type = package_type.into();
     // Normalize dimensions to valid even values
@@ -393,6 +423,7 @@ pub fn spawn_desktop_video_streamer(
             None => vdisp_mgr.hyprland_output(&display_id).await,
         };
         let resolved_capture = match capture_source {
+            CaptureSource::Kms => CaptureSource::PipeWire,
             CaptureSource::Auto if physical_output.is_some() && prefer_screencopy() => {
                 CaptureSource::Screencopy
             }
@@ -440,7 +471,43 @@ pub fn spawn_desktop_video_streamer(
                     .is_some();
 
             if has_pw {
-                run_gstreamer_pipewire_capture(
+                let mut first_frame = 1;
+                let scanout = capture_source == CaptureSource::Kms
+                    && !matches!(package_type, VideoPacketFormat::Pico4Dynamic)
+                    && kms::eligible(&cfg)
+                    && !vdisp_mgr.is_virtual(&display_id).await;
+                let mut grant = None;
+                if scanout {
+                    let Some(src) = vdisp_mgr.open_kms_source(&display_id).await else {
+                        warn!(%display_id, "ScreenCast grant unavailable; select the monitor again");
+                        return;
+                    };
+                    grant = src.kms_grant;
+                    if let Some(g) = &grant {
+                        if g.is_revoked() {
+                            return;
+                        }
+                        if g.try_claim() {
+                            let result = tokio::select! {
+                                biased;
+                                _ = g.revoked() => None,
+                                _ = stop_rx.wait_for(|stop| *stop) => None,
+                                result = kms::run(&cfg, src.capture_size, &cursor, &mut keyframe_rx,
+                                    &sender, &video_channel, package_type, &mut first_frame, g) => Some(result),
+                            };
+                            cursor.detach();
+                            let Some(result) = result else { return };
+                            if let Err(e) = result {
+                                warn!(%display_id, "KMS capture ended: {e:#}; using authorized PipeWire source");
+                            }
+                        }
+                    } else {
+                        warn!(%display_id, "KMS requires one monitored physical output; using PipeWire");
+                    }
+                } else if capture_source == CaptureSource::Kms {
+                    warn!(%display_id, "KMS requires GNOME Wayland with VA-API and H.264/HEVC; using PipeWire");
+                }
+                let capture = run_gstreamer_pipewire_capture(
                     display_id,
                     vdisp_mgr,
                     video_channel,
@@ -449,8 +516,18 @@ pub fn spawn_desktop_video_streamer(
                     sender,
                     keyframe_rx,
                     stop_rx,
-                )
-                .await;
+                    scanout,
+                    first_frame,
+                );
+                if let Some(g) = grant {
+                    tokio::select! {
+                        biased;
+                        _ = g.revoked() => info!("ScreenCast authorization ended; stopping capture"),
+                        _ = capture => {}
+                    }
+                } else {
+                    capture.await;
+                }
                 return;
             } else {
                 warn!(
@@ -1493,9 +1570,10 @@ async fn run_gstreamer_pipewire_capture(
     sender: PeerSender,
     mut keyframe_rx: mpsc::Receiver<()>,
     mut stop_rx: watch::Receiver<bool>,
+    bound_to_portal: bool,
+    mut frame_index: u32,
 ) {
     let mut backend = effective_backend(cfg.backend);
-    let mut frame_index: u32 = 1;
     let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
     let mut skip_portal_fd = false;
     let mut portal_reopens: u32 = 0;
@@ -1516,7 +1594,13 @@ async fn run_gstreamer_pipewire_capture(
     let mut hdr_test_frame: Option<std::path::PathBuf> = None;
 
     'pipeline_loop: while !*stop_rx.borrow() {
-        let pw = match vdisp_mgr.open_pipewire_source(&display_id).await {
+        let source = if bound_to_portal {
+            vdisp_mgr.open_kms_source(&display_id).await
+        } else {
+            vdisp_mgr.open_pipewire_source(&display_id).await
+        };
+        let pw = match source {
+            None if bound_to_portal => break,
             Some(src) => src,
             None => match std::env::var("PICO_PW_NODE")
                 .ok()
@@ -1527,6 +1611,7 @@ async fn run_gstreamer_pipewire_capture(
                     pw_fd: None,
                     crop: None,
                     capture_size: None,
+                    kms_grant: None,
                 },
                 None => {
                     warn!(display = %display_id, "PipeWire source unavailable on pipeline launch");
@@ -1764,13 +1849,17 @@ async fn run_gstreamer_pipewire_capture(
                 }
                 // Only physical monitors share the re-openable session; re-opening it for a
                 // virtual display would end the physical streams instead.
-                if use_fd && portal_reopens == 0 && !vdisp_mgr.is_virtual(&display_id).await {
+                if !bound_to_portal
+                    && use_fd
+                    && portal_reopens == 0
+                    && !vdisp_mgr.is_virtual(&display_id).await
+                {
                     portal_reopens += 1;
                     warn!(display = %display_id, "GPU PipeWire with portal fd=3 produced 0 frames; re-opening ScreenCast session");
                     vdisp_mgr.reopen_physical().await;
                     continue;
                 }
-                if use_fd {
+                if !bound_to_portal && use_fd {
                     warn!(display = %display_id, "GPU PipeWire with portal fd=3 produced 0 frames; retrying direct PipeWire socket");
                     skip_portal_fd = true;
                     continue;
@@ -2055,6 +2144,7 @@ async fn run_gstreamer_pipewire_capture(
         }
         if frames_this_run == 0
             && use_fd
+            && !bound_to_portal
             && portal_reopens == 0
             && !vdisp_mgr.is_virtual(&display_id).await
         {
@@ -2063,7 +2153,7 @@ async fn run_gstreamer_pipewire_capture(
             vdisp_mgr.reopen_physical().await;
             continue;
         }
-        if frames_this_run == 0 && use_fd {
+        if frames_this_run == 0 && use_fd && !bound_to_portal {
             warn!(
                 display = %display_id,
                 "PipeWire capture with portal fd=3 produced 0 frames; retrying direct PipeWire socket"

@@ -35,6 +35,8 @@ pub enum CaptureSource {
     Auto,
     X11,
     PipeWire,
+    /// Experimental scanout capture. Requires an active ScreenCast grant.
+    Kms,
     Screencopy,
     TestPattern,
 }

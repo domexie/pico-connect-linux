@@ -283,6 +283,14 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             "Wayland screencopy",
         ),
         ("pipewire", CaptureSource::PipeWire, "PipeWire"),
+        (
+            "kms",
+            CaptureSource::Kms,
+            s.t(
+                "实验性 KMS（GNOME · eDP · VA-API · 需授权）",
+                "Experimental KMS (GNOME · eDP · VA-API · pkexec)",
+            ),
+        ),
         ("test", CaptureSource::TestPattern, ""),
     ];
     let cap_id = capture

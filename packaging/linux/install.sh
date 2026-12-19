@@ -14,6 +14,7 @@ PREFIX="${1:-$default_prefix}"
 files=(
   bin/pico-connect-linux
   bin/pico-connect-gui
+  bin/pico-kms-helper
   lib/pico-connect-linux/driver_pico_linux.so
   lib/pico-connect-linux/libpico_vulkan_layer.so
   share/applications/pico-connect-gui.desktop

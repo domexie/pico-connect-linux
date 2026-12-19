@@ -15,6 +15,7 @@ apt-get update
 apt-get install -y --no-install-recommends \
   build-essential ca-certificates curl git pkg-config unzip xz-utils file \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+  libva-dev libdrm-dev libsystemd-dev libgbm-dev \
   libxkbcommon-dev libwayland-dev libvulkan-dev libfontconfig-dev \
   linux-libc-dev
 

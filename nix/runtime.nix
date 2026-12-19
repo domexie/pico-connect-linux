@@ -5,6 +5,10 @@ let
   inherit (pkgs) lib;
 in
 rec {
+  # KMS links these directly; the helper runs under pkexec without the
+  # GUI's wrapper environment and needs its own RPATH.
+  kmsLibs = with pkgs; [ libva libdrm systemd ];
+
   # winit / wgpu open these at runtime.
   guiLibs = with pkgs; [
     libGL
@@ -24,6 +28,7 @@ rec {
   cudaLibs = lib.optionals cudaSupport [ pkgs.cudaPackages.cuda_nvrtc ];
 
   runtimeBins = with pkgs; [
+    systemd # busctl: verify the current Mutter layout before authorizing KMS.
     wf-recorder
     bubblewrap
     ffmpeg-full

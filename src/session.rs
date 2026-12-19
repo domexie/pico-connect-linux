@@ -25,7 +25,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, trace, warn};
 use uuid::Uuid;
 
-use crate::desktop::capture::spawn_desktop_video_streamer;
+use crate::desktop::capture::spawn_desktop_video_with_cursor;
 use crate::desktop::display::{
     apply_os_display_layout, detect_displays, detect_logical_rects, fill_missing_display_rects,
     set_pico_hmd_outputs_enabled,
@@ -795,6 +795,7 @@ pub struct PeerSession {
     channel_roles: HashMap<u8, ChannelRole>,
     displays: Vec<DisplayInfo>,
     active_desktop: HashMap<String, ActiveStreamGroup>,
+    cursor: crate::desktop::cursor::Controller,
     active_vr: Option<ActiveStreamGroup>,
     active_audio: Option<ActiveStreamGroup>,
     active_audio_streams: Vec<AudioStream>,
@@ -887,6 +888,7 @@ impl PeerSession {
             channel_roles: HashMap::new(),
             displays: initial_displays,
             active_desktop: HashMap::new(),
+            cursor: Default::default(),
             active_vr: None,
             active_audio: None,
             active_audio_streams: Vec::new(),
@@ -1155,9 +1157,20 @@ impl PeerSession {
         let mut pch_input_rx = self.pch_input_rx.take();
         let mut stop_rx = self.stop_rx.take();
         let mut transport_resync_rx = self.sender.subscribe_resync();
+        let mut cursor_tick = tokio::time::interval(Duration::from_millis(12));
+        cursor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
+                _ = cursor_tick.tick(), if self.cursor.needs_poll() => {
+                    let ch = self.remote_switch_channel.or(self.local_switch_channel);
+                    self.cursor.poll(self.pch_requested_by_pc, |style| {
+                        let Some(ch) = ch else { return false };
+                        let ev = crate::proto::ps_rpc::pico_connect::MouseCursorStyleEvent { style };
+                        let msg = make_event_message(event_types::MOUSE_CURSOR_STYLE, &ev);
+                        matches!(self.sender.try_send_ctrl(ch, Bytes::from(msg.encode_to_vec())), Ok(true))
+                    });
+                }
                 stop_res = async {
                     if let Some(rx) = stop_rx.as_mut() {
                         rx.changed().await
@@ -1564,6 +1577,7 @@ impl PeerSession {
     /// (e.g. before a KDE Wayland portal dialog pops up so the user can interact with it).
     async fn force_release_pch_to_pc(&mut self) {
         let was_active = self.pch_requested_by_pc;
+        self.cursor.reset_focus();
         self.pch_requested_by_pc = false;
         self.pch_activated_at = None;
         self.pch_left_pc_window = false;
@@ -1602,6 +1616,7 @@ impl PeerSession {
     fn release_pch_on_disconnect(&mut self) {
         self.input.release_buttons();
         if self.pch_requested_by_pc {
+            self.cursor.reset_focus();
             self.pch_requested_by_pc = false;
             self.pch_activated_at = None;
             self.pch_left_pc_window = false;
@@ -1637,6 +1652,7 @@ impl PeerSession {
     }
 
     async fn return_pch_cursor_to_pc(&mut self, display_id: &str, norm_x: f32, norm_y: f32) {
+        self.cursor.reset_focus();
         self.pch_requested_by_pc = false;
         self.pch_activated_at = None;
         self.pch_left_pc_window = false;
@@ -1760,6 +1776,7 @@ impl PeerSession {
                 if active {
                     self.input.release_buttons();
                 }
+                self.cursor.reset_focus();
                 self.pch_requested_by_pc = active;
                 self.pch_activated_at = if active { Some(Instant::now()) } else { None };
                 self.pch_left_pc_window = false;
@@ -1800,6 +1817,7 @@ impl PeerSession {
                 if active {
                     self.input.release_buttons();
                 }
+                self.cursor.reset_focus();
                 self.pch_requested_by_pc = active;
                 self.pch_activated_at = if active { Some(Instant::now()) } else { None };
                 self.pch_left_pc_window = false;
@@ -3073,6 +3091,7 @@ impl PeerSession {
                             }
                         }
                     } else {
+                        self.cursor.motion(&ev.display_id, ev.action_event);
                         self.input.handle_motion(&ev);
                     }
                 }
@@ -3106,6 +3125,9 @@ impl PeerSession {
                         active = ev.active,
                         "HMD XRShellInputButtonEvent"
                     );
+                    if ev.source_type == 99 {
+                        self.cursor.region(ev.active);
+                    }
                     if self.pch_requested_by_pc && ev.source_type == 99 && !ev.active {
                         // HMD PSSDisplayRepository `inDisplayRegion false`: cursor left all PC display windows.
                         self.pch_left_pc_window = true;
@@ -3537,6 +3559,7 @@ impl PeerSession {
                         }
                     } else {
                         // HMD exited reverse control (e.g. cursor moved back onto a PC desktop window!)
+                        self.cursor.reset_focus();
                         self.pch_requested_by_pc = false;
                         self.pch_activated_at = None;
                         self.pch_left_pc_window = false;
@@ -3899,6 +3922,7 @@ impl PeerSession {
         // Only replace displays explicitly re-requested; keep other active displays running!
         for p in &params {
             if let Some(prev) = self.active_desktop.remove(&p.display_id) {
+                self.cursor.remove(&p.display_id);
                 let _ = prev.stop_tx.send(true);
                 for ch in prev.channels {
                     self.channel_roles.remove(&ch);
@@ -4177,7 +4201,9 @@ impl PeerSession {
             self.video_tx_channels
                 .insert(pv.stream_id, (Arc::clone(&pv.tx_ch), pv.kf_tx));
             let (d_stop_tx, d_stop_rx) = watch::channel(false);
-            spawn_desktop_video_streamer(
+            let kms = self.cfg.capture_source == CaptureSource::Kms
+                && self.protocol() == PeerProtocol::Modern;
+            spawn_desktop_video_with_cursor(
                 pv.display_id.clone(),
                 self.displays
                     .iter()
@@ -4189,12 +4215,21 @@ impl PeerSession {
                     .map(|d| d.display_name.clone()),
                 pv.tx_ch,
                 self.cfg.video_packet_format(self.protocol()),
-                self.cfg.capture_source,
+                if self.cfg.capture_source == CaptureSource::Kms && !kms {
+                    CaptureSource::PipeWire
+                } else {
+                    self.cfg.capture_source
+                },
                 self.vdisp_mgr.clone(),
                 pv.enc_cfg,
                 self.sender.clone(),
                 pv.kf_rx,
                 d_stop_rx,
+                if kms {
+                    self.cursor.register(&pv.display_id)
+                } else {
+                    Default::default()
+                },
             );
             if let Some(prev) = self.active_desktop.insert(
                 pv.display_id,
@@ -4784,6 +4819,7 @@ impl PeerSession {
                         self.video_tx_channels.remove(&vs.stream_id);
                     }
                     if let Some(grp) = self.active_desktop.remove(id) {
+                        self.cursor.remove(id);
                         let _ = grp.stop_tx.send(true);
                         for ch in grp.channels {
                             self.channel_roles.remove(&ch);
@@ -4793,6 +4829,7 @@ impl PeerSession {
                 }
             }
             None => {
+                self.cursor.clear();
                 for (_, vs) in self.desktop_video_streams.drain() {
                     self.video_tx_channels.remove(&vs.stream_id);
                 }
@@ -4815,6 +4852,7 @@ impl PeerSession {
     }
 
     fn stop_desktop_streaming(&mut self) {
+        self.cursor.clear();
         self.input.release_buttons();
         if let Some(ch) = self.desktop_event_channel.take() {
             self.channel_roles.remove(&ch);

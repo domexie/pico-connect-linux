@@ -1,5 +1,9 @@
 pub mod backend;
 pub mod capture;
+pub(crate) mod cursor;
+mod cursor_shape;
+mod kms_client;
+mod kms_vpp;
 pub mod display;
 pub mod gst_pipeline;
 pub mod input;
