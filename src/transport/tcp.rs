@@ -33,6 +33,13 @@ const MAX_VIDEO_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const STALE_VIDEO_AGE: Duration = Duration::from_millis(120);
 const TCP_INFO_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const TCP_PURGE_COOLDOWN: Duration = Duration::from_millis(500);
+const SLOW_WRITE_THRESHOLD: Duration = Duration::from_millis(40);
+const SLOW_WRITE_LOG_INTERVAL: Duration = Duration::from_secs(1);
+// A video frame blocks every channel while being written. Allow more time for
+// reliable control/bulk packets, which can be much larger than a typical frame.
+const VIDEO_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const OTHER_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const VIDEO_STATS_INTERVAL: Duration = Duration::from_secs(5);
 const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
 const RECONNECT_HELLO_PEEK_TIMEOUT: Duration = Duration::from_millis(150);
 const RECONNECT_HELLO_READ_TIMEOUT: Duration = Duration::from_millis(500);
@@ -161,6 +168,15 @@ impl QueuedVideoQueue {
             }
             notified.await;
         }
+    }
+
+    fn backlog(&self) -> (usize, u64) {
+        let g = self.inner.lock().unwrap();
+        let oldest_ms = g
+            .items
+            .front()
+            .map_or(0, |q| q.enqueued_at.elapsed().as_millis() as u64);
+        (g.items.len(), oldest_ms)
     }
 
     /// Purge all queued video packets (matches official `DropQueuedMediaData`).
@@ -478,9 +494,11 @@ enum SocketLoopExit {
     Rebound(TcpStream),
 }
 
-async fn write_reconnect_hello(stream: &mut TcpStream, token: u64) -> Result<()> {
+async fn write_reconnect_hello(stream: &mut TcpStream, token: u64, budget: Duration) -> Result<()> {
     let hello = encode_reconnect_hello(token);
-    stream.write_all(&hello).await?;
+    tokio::time::timeout(budget, stream.write_all(&hello))
+        .await
+        .context("PRC1 hello write timed out")??;
     Ok(())
 }
 
@@ -621,7 +639,7 @@ pub(crate) async fn connect_tcp_with_recovery(
         return Ok(spawn_tcp_transport(stream, addr));
     }
     let token = generate_reconnect_token();
-    write_reconnect_hello(&mut stream, token)
+    write_reconnect_hello(&mut stream, token, CLIENT_RECONNECT_ATTEMPT_TIMEOUT)
         .await
         .with_context(|| format!("sending initial PRC1 reconnect hello to {addr}"))?;
     debug!(
@@ -658,6 +676,48 @@ fn write_half_raw_fd(_w: &OwnedWriteHalf) -> i32 {
     -1
 }
 
+#[derive(Default)]
+struct VideoWriteStats {
+    packets: u64,
+    wire_bytes: u64,
+    queue_total: Duration,
+    queue_max: Duration,
+    write_total: Duration,
+    write_max: Duration,
+    slow_writes: u64,
+}
+
+impl VideoWriteStats {
+    fn record(&mut self, bytes: usize, wait: Duration, write: Duration) {
+        self.packets += 1;
+        self.wire_bytes += bytes as u64;
+        self.queue_total += wait;
+        self.queue_max = self.queue_max.max(wait);
+        self.write_total += write;
+        self.write_max = self.write_max.max(write);
+        self.slow_writes += u64::from(write >= SLOW_WRITE_THRESHOLD);
+    }
+
+    fn report(&self, peer: &str, elapsed: Duration) {
+        if self.packets == 0 {
+            return;
+        }
+        info!(
+            peer,
+            window_ms = elapsed.as_millis() as u64,
+            packets = self.packets,
+            wire_bytes = self.wire_bytes,
+            mbps = self.wire_bytes as f64 * 8e-6 / elapsed.as_secs_f64(),
+            queue_avg_us = self.queue_total.as_micros() as u64 / self.packets,
+            queue_max_us = self.queue_max.as_micros() as u64,
+            write_avg_us = self.write_total.as_micros() as u64 / self.packets,
+            write_max_us = self.write_max.as_micros() as u64,
+            slow_writes = self.slow_writes,
+            "TCP video write stats"
+        );
+    }
+}
+
 async fn run_writer_half(
     mut writer: OwnedWriteHalf,
     mut ctrl_rx: mpsc::Receiver<TransportPacket>,
@@ -672,10 +732,13 @@ async fn run_writer_half(
     tcp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut prev_info: Option<TcpInfoSnapshot> = None;
     let mut last_purge: Option<Instant> = None;
+    let mut last_slow_write_log: Option<Instant> = None;
+    let mut stats = VideoWriteStats::default();
+    let mut stats_started = Instant::now();
     let mut session_closed = false;
 
     loop {
-        let pkt = tokio::select! {
+        let (pkt, video_wait) = tokio::select! {
             biased;
             res = cancel_rx.changed() => {
                 if res.is_err() || *cancel_rx.borrow() {
@@ -684,13 +747,19 @@ async fn run_writer_half(
                 continue;
             }
             c = ctrl_rx.recv() => match c {
-                Some(p) => p,
+                Some(p) => (p, None),
                 None => {
                     session_closed = true;
                     break;
                 }
             },
             _ = tcp_tick.tick() => {
+                let elapsed = stats_started.elapsed();
+                if elapsed >= VIDEO_STATS_INTERVAL {
+                    stats.report(&peer_addr, elapsed);
+                    stats = VideoWriteStats::default();
+                    stats_started = Instant::now();
+                }
                 // 1. Drop stale queued video if head-of-queue aged past 120ms
                 let (stale_cnt, stale_bytes, oldest_ms) = video_queue.purge_if_stale(STALE_VIDEO_AGE);
                 if stale_cnt > 0 {
@@ -699,6 +768,8 @@ async fn run_writer_half(
                         dropped = stale_cnt,
                         bytes = stale_bytes,
                         oldest_age_ms = oldest_ms,
+                        resync_reason = "tcp_stale_queue",
+                        tcp_info = ?read_tcp_info(raw_fd),
                         "[ABR] purged stale queued video frames"
                     );
                     last_purge = Some(Instant::now());
@@ -720,6 +791,7 @@ async fn run_writer_half(
                                 dropped = cnt,
                                 bytes,
                                 oldest_age_ms = oldest,
+                                resync_reason = "tcp_congestion_purge",
                                 "[ABR] TCP_INFO congestion detected; purged queued media & requesting keyframe"
                             );
                             last_purge = Some(Instant::now());
@@ -732,20 +804,24 @@ async fn run_writer_half(
             }
             v = video_queue.pop_async() => match v {
                 Some(q) => {
-                    if q.enqueued_at.elapsed() > STALE_VIDEO_AGE {
+                    let wait = q.enqueued_at.elapsed();
+                    if wait > STALE_VIDEO_AGE {
                         let (extra, extra_bytes, _) = video_queue.purge_all();
                         warn!(
                             peer = %peer_addr,
                             dropped = extra + 1,
                             bytes = extra_bytes + q.pkt.payload.len(),
-                            oldest_age_ms = q.enqueued_at.elapsed().as_millis() as u64,
+                            oldest_age_ms = wait.as_millis() as u64,
+                            channel = q.pkt.channel,
+                            resync_reason = "tcp_stale_queue",
+                            tcp_info = ?read_tcp_info(raw_fd),
                             "[ABR] dropped stale video frame(s) & requesting keyframe"
                         );
                         last_purge = Some(Instant::now());
                         bump_resync(&resync_tx);
                         continue;
                     }
-                    q.pkt
+                    (q.pkt, Some(wait))
                 }
                 None => {
                     session_closed = true;
@@ -766,20 +842,64 @@ async fn run_writer_half(
             "TCP TX"
         );
 
+        let write_timeout = if video_wait.is_some() {
+            VIDEO_WRITE_TIMEOUT
+        } else {
+            OTHER_WRITE_TIMEOUT
+        };
+        let write_started = Instant::now();
+        // write_all may already have emitted a prefix. Never reuse this socket
+        // after cancellation or timeout; the supervisor must replace both halves.
         let write_res = tokio::select! {
             biased;
-            res = cancel_rx.changed() => {
-                if res.is_err() || *cancel_rx.borrow() {
-                    debug!(peer = %peer_addr, "[reconnect-diag] cancelled in-flight TCP write");
+            _ = cancel_rx.wait_for(|&cancel| cancel) => {
+                debug!(peer = %peer_addr, "[reconnect-diag] cancelled in-flight TCP write");
+                break;
+            }
+            res = tokio::time::timeout(write_timeout, writer.write_all(&frame_buf)) => match res {
+                Ok(result) => result,
+                Err(_) => {
+                    let (video_queue_depth, oldest_age_ms) = video_queue.backlog();
+                    warn!(
+                        peer = %peer_addr,
+                        channel = pkt.channel,
+                        bytes = frame_buf.len(),
+                        write_ms = write_started.elapsed().as_millis() as u64,
+                        video_wait_ms = video_wait.map(|d| d.as_millis() as u64),
+                        video_queue_depth,
+                        oldest_age_ms,
+                        tcp_info = ?read_tcp_info(raw_fd),
+                        "[reconnect-diag] TCP write timed out; closing socket"
+                    );
                     break;
                 }
-                Ok(())
-            }
-            res = writer.write_all(&frame_buf) => res,
+            },
         };
+        let write_elapsed = write_started.elapsed();
+        if write_elapsed >= SLOW_WRITE_THRESHOLD
+            && last_slow_write_log.is_none_or(|t| t.elapsed() >= SLOW_WRITE_LOG_INTERVAL)
+        {
+            last_slow_write_log = Some(Instant::now());
+            let (video_queue_depth, oldest_age_ms) = video_queue.backlog();
+            warn!(
+                peer = %peer_addr,
+                channel = pkt.channel,
+                bytes = frame_buf.len(),
+                write_ms = write_elapsed.as_millis() as u64,
+                video_wait_ms = video_wait.map(|d| d.as_millis() as u64),
+                video_queue_depth,
+                oldest_age_ms,
+                tcp_info = ?read_tcp_info(raw_fd),
+                error = ?write_res.as_ref().err(),
+                "slow TCP write"
+            );
+        }
         if let Err(e) = write_res {
             debug!(peer = %peer_addr, "TCP write error: {e}");
             break;
+        }
+        if let Some(wait) = video_wait {
+            stats.record(frame_buf.len(), wait, write_elapsed);
         }
     }
 
@@ -999,6 +1119,7 @@ fn spawn_tcp_transport_internal(
                 SocketLoopExit::Rebound(new_stream) => {
                     info!(
                         peer = %addr_sup,
+                        resync_reason = "tcp_reconnect",
                         "[reconnect-diag][server] switched live session to proactive rebound socket"
                     );
                     cur_stream = new_stream;
@@ -1029,6 +1150,7 @@ fn spawn_tcp_transport_internal(
                         info!(
                             peer = %addr_sup,
                             token = format_args!("{:#018x}", *token),
+                            resync_reason = "tcp_reconnect",
                             "[reconnect-diag][server] transparent TCP recovery succeeded"
                         );
                         cur_stream = new_stream;
@@ -1065,7 +1187,10 @@ fn spawn_tcp_transport_internal(
                         match dial {
                             Ok(Ok(mut s)) => {
                                 configure_tcp_stream(&s);
-                                if write_reconnect_hello(&mut s, *token).await.is_ok() {
+                                let budget = deadline
+                                    .saturating_duration_since(tokio::time::Instant::now())
+                                    .min(CLIENT_RECONNECT_ATTEMPT_TIMEOUT);
+                                if write_reconnect_hello(&mut s, *token, budget).await.is_ok() {
                                     reconnected = Some(s);
                                     break;
                                 }
@@ -1092,6 +1217,7 @@ fn spawn_tcp_transport_internal(
                         info!(
                             peer = %addr,
                             token = format_args!("{:#018x}", *token),
+                            resync_reason = "tcp_reconnect",
                             "[reconnect-diag][client] transparent TCP reconnect succeeded"
                         );
                         cur_stream = new_stream;
@@ -1132,6 +1258,73 @@ fn spawn_tcp_transport_internal(
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn video_stats_accumulate_completed_writes() {
+        let mut stats = VideoWriteStats::default();
+        stats.record(500, Duration::from_millis(4), Duration::from_millis(1));
+        stats.record(800, Duration::from_millis(2), SLOW_WRITE_THRESHOLD);
+        assert_eq!(stats.packets, 2);
+        assert_eq!(stats.wire_bytes, 1300);
+        assert_eq!(stats.slow_writes, 1);
+        assert_eq!(stats.queue_total, Duration::from_millis(6));
+        assert_eq!(stats.queue_max, Duration::from_millis(4));
+        assert_eq!(
+            stats.write_total,
+            SLOW_WRITE_THRESHOLD + Duration::from_millis(1)
+        );
+        assert_eq!(stats.write_max, SLOW_WRITE_THRESHOLD);
+    }
+
+    #[tokio::test]
+    async fn stalled_partial_video_write_exits_for_recovery_without_consuming_control() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        socket2::SockRef::from(&server)
+            .set_send_buffer_size(4096)
+            .unwrap();
+        socket2::SockRef::from(&client)
+            .set_recv_buffer_size(4096)
+            .unwrap();
+        let (_reader, writer) = server.into_split();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(1);
+        let (resync_tx, _resync_rx) = watch::channel(0);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let queue = Arc::new(QueuedVideoQueue::new());
+        assert!(queue.push(TransportPacket {
+            channel: 2,
+            payload: Bytes::from(vec![1; 2 * 1024 * 1024]),
+        }));
+        let task = tokio::spawn(run_writer_half(
+            writer,
+            ctrl_rx,
+            queue,
+            resync_tx,
+            cancel_rx,
+            addr.to_string(),
+        ));
+        // Read only the channel byte so the rest of the frame stalls mid-write.
+        let channel = tokio::time::timeout(Duration::from_secs(1), client.read_u8())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(channel, 2);
+        ctrl_tx
+            .try_send(TransportPacket {
+                channel: 1,
+                payload: Bytes::new(),
+            })
+            .unwrap();
+        let (mut remaining, closed) =
+            tokio::time::timeout(VIDEO_WRITE_TIMEOUT + Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(!closed, "supervisor should attempt recovery");
+        assert_eq!(remaining.try_recv().unwrap().channel, 1);
+    }
 
     #[test]
     fn tcp_info_congestion_heuristic_detects_retrans_and_saturation() {
@@ -1175,7 +1368,9 @@ mod tests {
                 payload: Bytes::from(vec![i; 1024]),
             }));
         }
+        assert_eq!(q.backlog().0, 4);
         let (cnt, bytes, _) = q.purge_all();
+        assert_eq!(q.backlog(), (0, 0));
         assert_eq!(cnt, 4);
         assert_eq!(bytes, 4096);
         assert!(q.try_pop().is_none());
