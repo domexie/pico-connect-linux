@@ -1,8 +1,7 @@
 //! Linux monitor detection and layout synchronization.
 //!
-//! The public entry points dispatch through the session's [`super::backend`] chain (niri IPC on
-//! niri; KScreen → XRandR → DRM elsewhere). This file holds the KScreen / XRandR / DRM
-//! implementations those backends use.
+//! Public entry points dispatch through the session's [`super::backend`] chain.
+//! This file holds the KScreen / XRandR / DRM implementations.
 
 use std::collections::HashMap;
 use std::fs;
@@ -72,6 +71,11 @@ pub fn fill_missing_display_rects(
     let recorded = virtual_outputs().lock().unwrap().clone();
     for d in displays {
         if rects.contains_key(&d.display_name) {
+            continue;
+        }
+        // A missing Mutter connector has gone away. Never let its old ID
+        // claim the rect of a newly plugged-in (possibly unshared) monitor.
+        if super::backend::Gnome::owns_monitor(&d.display_id) {
             continue;
         }
         if let Some(&(_, rect)) = recorded.get(&d.display_name) {

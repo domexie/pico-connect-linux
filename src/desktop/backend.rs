@@ -4,9 +4,8 @@
 //! [`DesktopBackend`]: monitor detection, logical layout, applying layout edits, mapping
 //! ScreenCast streams to monitors, and which capture / pointer paths fit the session.
 //!
-//! Backends are tried in a fixed order per session ([`chain`]): niri sessions use niri IPC
-//! (then DRM); everything else keeps the historical KScreen → XRandR → DRM order, so KDE
-//! Plasma behaves exactly as before.
+//! niri, Hyprland and GNOME Wayland use compositor-specific backends before DRM.
+//! Other sessions, including Plasma on Wayland and X11, keep KScreen → XRandR → DRM.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -14,8 +13,7 @@ use std::sync::OnceLock;
 use anyhow::Result;
 
 use super::display::{self, LogicalMonitorRect};
-use super::hyprland;
-use super::niri;
+use super::{gnome, hyprland, niri};
 use crate::proto::ps_rpc::pico_connect::DisplayInfo;
 
 pub trait DesktopBackend: Send + Sync {
@@ -97,6 +95,45 @@ impl DesktopBackend for Niri {
     }
 }
 
+/// GNOME Wayland (`org.gnome.Mutter.DisplayConfig`, read-only).
+pub struct Gnome;
+
+impl Gnome {
+    pub(super) fn owns_monitor(id: &str) -> bool {
+        primary().name() == "gnome" && gnome::is_monitor_id(id)
+    }
+
+    pub(super) fn layout() -> Option<gnome::Layout> {
+        match gnome::Layout::query() {
+            Ok(layout) => Some(layout),
+            Err(e) => {
+                tracing::warn!("GNOME GetCurrentState query failed: {e:#}");
+                None
+            }
+        }
+    }
+}
+
+impl DesktopBackend for Gnome {
+    fn name(&self) -> &'static str {
+        "gnome"
+    }
+    fn detect_displays(&self) -> Option<Vec<DisplayInfo>> {
+        Self::layout().map(|layout| layout.displays())
+    }
+    fn logical_rects(&self) -> HashMap<String, LogicalMonitorRect> {
+        Self::layout()
+            .map(|layout| layout.rects())
+            .unwrap_or_default()
+    }
+    fn apply_layout(&self, _physical: &[&DisplayInfo]) -> Option<Result<String>> {
+        None
+    }
+    fn output_transform(&self, output: &str) -> Option<String> {
+        Self::layout()?.output_transform(output).map(str::to_string)
+    }
+}
+
 /// Hyprland (`hyprctl`), wlr-screencopy (`wf-recorder`) and headless virtual outputs.
 pub struct Hyprland;
 
@@ -172,6 +209,26 @@ impl DesktopBackend for Drm {
     }
 }
 
+// Only opt into Mutter for a GNOME Wayland session. Never drop Plasma's XRandR
+// fallback: the same chain handles detection and applying a monitor layout.
+fn default_chain(
+    desktop: &str,
+    session: &str,
+    has_wayland: bool,
+) -> Vec<&'static dyn DesktopBackend> {
+    let is = |name: &str| {
+        desktop
+            .split(':')
+            .any(|part| part.trim().eq_ignore_ascii_case(name))
+    };
+    let wayland = session.eq_ignore_ascii_case("wayland") || (session.is_empty() && has_wayland);
+    if wayland && is("GNOME") && !is("KDE") && !is("Plasma") {
+        vec![&Gnome, &Drm]
+    } else {
+        vec![&KScreen, &Xrandr, &Drm]
+    }
+}
+
 /// Backends to try, in order, for this session (decided once from the environment).
 pub fn chain() -> &'static [&'static dyn DesktopBackend] {
     static CHAIN: OnceLock<Vec<&'static dyn DesktopBackend>> = OnceLock::new();
@@ -181,7 +238,11 @@ pub fn chain() -> &'static [&'static dyn DesktopBackend] {
         } else if hyprland::active() {
             vec![&Hyprland, &Drm]
         } else {
-            vec![&KScreen, &Xrandr, &Drm]
+            default_chain(
+                &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+                &std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
+                std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty()),
+            )
         };
         tracing::info!(
             backends = ?chain.iter().map(|b| b.name()).collect::<Vec<_>>(),
@@ -194,4 +255,41 @@ pub fn chain() -> &'static [&'static dyn DesktopBackend] {
 /// The session's main backend (capabilities and logical layout come from it).
 pub fn primary() -> &'static dyn DesktopBackend {
     chain()[0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(desktop: &str, session: &str, has_wayland: bool) -> Vec<&'static str> {
+        default_chain(desktop, session, has_wayland)
+            .iter()
+            .map(|backend| backend.name())
+            .collect()
+    }
+
+    #[test]
+    fn plasma_keeps_kscreen_and_both_fallbacks() {
+        for desktop in ["KDE", "Plasma", "KDE:GNOME", "gnome:plasma", ""] {
+            for (session, display) in [("wayland", true), ("x11", false), ("", true)] {
+                assert_eq!(
+                    names(desktop, session, display),
+                    ["kscreen", "xrandr", "drm"],
+                    "{desktop}:{session}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_gnome_wayland_uses_mutter() {
+        assert_eq!(names("ubuntu:GNOME", "wayland", false), ["gnome", "drm"]);
+        assert_eq!(names("gnome", "", true), ["gnome", "drm"]);
+        for (session, display) in [("x11", false), ("x11", true), ("", false)] {
+            assert_eq!(
+                names("GNOME", session, display),
+                ["kscreen", "xrandr", "drm"]
+            );
+        }
+    }
 }

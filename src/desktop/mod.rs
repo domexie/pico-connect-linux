@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod capture;
 pub mod display;
+mod gnome;
 pub mod gst_pipeline;
 pub mod input;
 mod hyprland;

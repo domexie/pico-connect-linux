@@ -370,13 +370,24 @@ impl VirtualDisplayManager {
             ));
         }
 
+        // After the picker returns, get both identity and geometry from one
+        // current Mutter snapshot. The pre-warm / reopen list can be stale.
+        let backend = super::backend::primary();
+        let (mutter, logical_rects) = tokio::task::spawn_blocking(move || {
+            if backend.name() == "gnome" {
+                (super::backend::Gnome::layout(), HashMap::new())
+            } else {
+                (None, detect_logical_rects())
+            }
+        })
+        .await
+        .unwrap_or_default();
+        let current = mutter.as_ref().map(|layout| layout.displays());
+        let displays = current.as_deref().unwrap_or(displays);
         let physical_displays: Vec<&DisplayInfo> = displays
             .iter()
             .filter(|d| d.display_type != DisplayType::KDisplayTypePicoVirtual as i32)
             .collect();
-        let logical_rects = tokio::task::spawn_blocking(detect_logical_rects)
-            .await
-            .unwrap_or_default();
 
         let mut nodes: HashMap<String, NodeMapping> = HashMap::new();
         let mut first_node = None;
@@ -388,12 +399,17 @@ impl VirtualDisplayManager {
         let mut mapped_via_workspace_crop = false;
         // Backends that know which output each ScreenCast stream shows (niri) map streams
         // exactly; others (KDE) match by position/size and may crop a combined workspace stream.
-        let backend = super::backend::primary();
         let cast_outputs = tokio::task::spawn_blocking(move || backend.screencast_outputs())
             .await
             .ok()
             .flatten();
-        let exact = cast_outputs.is_some();
+        // A temporary query failure cannot turn existing Mutter IDs into
+        // guesses. Keep the legacy path for a session using only DRM.
+        let use_mutter = mutter.is_some()
+            || physical_displays
+                .iter()
+                .any(|d| super::backend::Gnome::owns_monitor(&d.display_id));
+        let exact = cast_outputs.is_some() || use_mutter;
         let cast_outputs = cast_outputs.unwrap_or_default();
         if !exact && streams.len() == 1 && logical_rects.len() > 1 {
             let s = &streams[0];
@@ -494,7 +510,15 @@ impl VirtualDisplayManager {
 
                 // Match to DisplayInfo by exact logical (x, y) from kscreen-doctor first,
                 // falling back to DisplayInfo origin or orientation if pos is None.
-                let best = if exact {
+                let best = if use_mutter {
+                    mutter.as_ref().and_then(|layout| {
+                        let id = layout.stream_id(pos, size)?;
+                        physical_displays
+                            .iter()
+                            .copied()
+                            .find(|d| d.display_id == id)
+                    })
+                } else if exact {
                     // Portal size is logical, not necessarily the encoded frame size.
                     // Do not guess between two monitors of the same size/orientation.
                     let name = cast_outputs.get(&nid);
