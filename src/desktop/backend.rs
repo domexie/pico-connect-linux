@@ -39,6 +39,17 @@ pub trait DesktopBackend: Send + Sync {
         None
     }
 
+    /// Allow the opt-in 120 Hz → 90 fps PipeWire path for a physical GNOME output.
+    fn supports_120_to_90(&self) -> bool {
+        matches!(self.name(), "kscreen" | "gnome")
+            && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
+            && is_gnome_wayland(
+                &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+                &std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
+                true,
+            )
+    }
+
     /// The compositor supports wlr-screencopy well enough to prefer it over the ScreenCast
     /// portal in `CaptureSource::Auto` (tool availability is checked by the capture code).
     fn prefers_screencopy(&self) -> bool {
@@ -55,6 +66,36 @@ pub trait DesktopBackend: Send + Sync {
     /// compositor-native capture/touch paths that must rotate frames themselves.
     fn output_transform(&self, _output: &str) -> Option<String> {
         None
+    }
+}
+
+// GNOME may use the generic KScreen → XRandR → DRM chain. Check the session,
+// not the display detection tool, and preserve Plasma in mixed environments.
+fn is_gnome_wayland(desktop: &str, session: &str, has_display: bool) -> bool {
+    let mut names = desktop.split(':').map(str::trim);
+    (session.eq_ignore_ascii_case("wayland") || (session.is_empty() && has_display))
+        && names.clone().any(|n| n.eq_ignore_ascii_case("gnome"))
+        && !names.any(|n| n.eq_ignore_ascii_case("kde") || n.eq_ignore_ascii_case("plasma"))
+}
+
+#[test]
+fn only_gnome_wayland_enables_session_capabilities() {
+    assert!(is_gnome_wayland("ubuntu:GNOME", "wayland", false));
+    assert!(is_gnome_wayland(" gnome :GNOME-Classic", "", true));
+    assert!(!is_gnome_wayland("GNOME", "x11", true));
+    assert!(!is_gnome_wayland("GNOME", "", false));
+    for desktop in [
+        "KDE",
+        "KDE:Plasma",
+        "Plasma:GNOME",
+        "GNOME:KDE",
+        "GNOME-Classic",
+        "notGNOME",
+        "GNOME-like",
+        "niri",
+        "",
+    ] {
+        assert!(!is_gnome_wayland(desktop, "wayland", true));
     }
 }
 

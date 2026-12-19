@@ -97,20 +97,11 @@ fn on_device(element: &str, device: &str) -> bool {
             .is_some_and(|(actual, selected)| actual == selected)
 }
 
-// The generic XRandR/DRM backends assume 60 Hz. Let users with a physical
-// 120 Hz GNOME monitor opt in without querying Mutter on other desktops.
+// The session backend decides whether the compositor supports this pacing mode.
 pub(super) fn request_120_to_90() -> bool {
     std::env::var("PICO_GNOME_120_TO_90").as_deref() == Ok("1")
-        && std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| is_gnome(&desktop))
+        && super::backend::primary().supports_120_to_90()
         && gst_element_available("capssetter")
-}
-
-fn is_gnome(desktop: &str) -> bool {
-    let mut names = desktop.split(':').map(str::trim);
-    names.clone().any(|name| name.eq_ignore_ascii_case("gnome"))
-        && !names
-            .any(|name| name.eq_ignore_ascii_case("kde") || name.eq_ignore_ascii_case("plasma"))
 }
 
 pub(super) struct Pipeline {
@@ -390,23 +381,6 @@ mod tests {
         assert!(line.contains("videocrop left=10 top=20 right=30 bottom=40 ! vapostproc"));
         assert!(line.contains("key-int-max=30"));
         assert!(!line.contains("fd=3") && !line.contains("DMA_DRM"));
-    }
-
-    #[test]
-    fn only_exact_gnome_desktop_tokens_allow_the_split() {
-        assert!(is_gnome("ubuntu:GNOME"));
-        assert!(is_gnome("gnome"));
-        for desktop in [
-            "KDE",
-            "KDE:Plasma",
-            "KDE:GNOME",
-            "GNOME:Plasma",
-            "notGNOME",
-            "GNOME-like",
-            "",
-        ] {
-            assert!(!is_gnome(desktop));
-        }
     }
 
     #[test]
