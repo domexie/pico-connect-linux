@@ -217,6 +217,11 @@ pub fn ffmpeg_output_format(codec: VideoCodecType) -> &'static str {
     }
 }
 
+/// Explicit VA-API render node for hybrid GPUs; preserve the historical default otherwise.
+pub fn vaapi_device() -> String {
+    std::env::var("PICO_VAAPI_DEVICE").unwrap_or_else(|_| "/dev/dri/renderD128".into())
+}
+
 /// Append proper FFmpeg video filter + pixel format + device args for NVENC / VA-API / Software.
 pub fn build_ffmpeg_encoder_args(
     cfg: &VideoEncoderConfig,
@@ -233,7 +238,7 @@ pub fn build_ffmpeg_encoder_args(
 
     let mut pre_input_args = Vec::new();
     if is_vaapi {
-        pre_input_args.extend(["-vaapi_device".into(), "/dev/dri/renderD128".into()]);
+        pre_input_args.extend(["-vaapi_device".into(), vaapi_device()]);
     }
 
     let mut post_input_args: Vec<String> = Vec::new();
@@ -746,6 +751,15 @@ pub fn spawn_raw_frame_encoder<M: Send + Sync + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vaapi_encoder_uses_selected_render_node() {
+        let cfg = VideoEncoderConfig::default();
+        let (_, pre_input, _) = build_ffmpeg_encoder_args(&cfg, EncoderBackend::Vaapi, None);
+        assert_eq!(pre_input, vec!["-vaapi_device".to_string(), vaapi_device()]);
+        let (_, pre_input, _) = build_ffmpeg_encoder_args(&cfg, EncoderBackend::Nvenc, None);
+        assert!(pre_input.is_empty());
+    }
 
     #[test]
     fn stream_sizes_align_to_the_coding_block() {
