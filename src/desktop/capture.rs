@@ -472,12 +472,18 @@ pub(crate) fn spawn_desktop_video_with_cursor(
 
             if has_pw {
                 let mut first_frame = 1;
-                let scanout = capture_source == CaptureSource::Kms
+                let panel = if capture_source == CaptureSource::Kms
                     && !matches!(package_type, VideoPacketFormat::Pico4Dynamic)
                     && kms::eligible(&cfg)
-                    && !vdisp_mgr.is_virtual(&display_id).await;
+                    && !vdisp_mgr.is_virtual(&display_id).await
+                {
+                    super::backend::primary().kms_panel()
+                } else {
+                    None
+                };
+                let scanout = panel.is_some();
                 let mut grant = None;
-                if scanout {
+                if let Some(panel) = panel {
                     let Some(src) = vdisp_mgr.open_kms_source(&display_id).await else {
                         warn!(%display_id, "ScreenCast grant unavailable; select the monitor again");
                         return;
@@ -492,7 +498,7 @@ pub(crate) fn spawn_desktop_video_with_cursor(
                                 biased;
                                 _ = g.revoked() => None,
                                 _ = stop_rx.wait_for(|stop| *stop) => None,
-                                result = kms::run(&cfg, src.capture_size, &cursor, &mut keyframe_rx,
+                                result = kms::run(panel, &cfg, src.capture_size, &cursor, &mut keyframe_rx,
                                     &sender, &video_channel, package_type, &mut first_frame, g) => Some(result),
                             };
                             cursor.detach();

@@ -79,6 +79,11 @@ Arch 的 `.pkg.tar.zst` 和通用 `.tar.gz`（`./install.sh`）；Nix 用户可�
 
 1. 安装构建依赖：Rust（stable）、`protobuf`（protoc）、`gcc`、`pkg-config`、OpenVR 与 Vulkan 头文件、
    FFmpeg、PipeWire、GStreamer（base/good/bad 插件），以及 Wayland、X11、xkbcommon 开发包。
+   即使使用默认采集模式，构建服务端和独立 KMS 助手也需要链接 libva（含 libva-drm）、libdrm、libsystemd 和
+   GStreamer allocators，测试还需要 GBM。Ubuntu 请安装
+   `libva-dev libdrm-dev libsystemd-dev libgstreamer-plugins-base1.0-dev libgbm-dev`。
+   实验性 `--capture kms` 运行时另需 `busctl` 和 polkit（`pkexec`）。它直接读取硬件显示输出，而非门户过滤后的画面。
+   请只对可信的助手授权，不要以 root 身份运行图形界面。
 2. 构建服务端与 SteamVR 驱动：
 
    ```bash

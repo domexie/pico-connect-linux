@@ -81,6 +81,11 @@ Each [release](https://github.com/xkeyC/pico-connect-linux/releases) has a `.deb
 
 1. Install the build dependencies: Rust (stable), `protobuf` (protoc), `gcc`, `pkg-config`, OpenVR and Vulkan headers,
    FFmpeg, PipeWire, GStreamer (base/good/bad plugins), and the Wayland, X11 and xkbcommon development packages.
+   The server and standalone KMS helper also link against libva (including libva-drm), libdrm, libsystemd and
+   GStreamer allocators, even if you use the default capture mode. Tests also link GBM. On Ubuntu install
+   `libva-dev libdrm-dev libsystemd-dev libgstreamer-plugins-base1.0-dev libgbm-dev`.
+   Experimental `--capture kms` also needs `busctl` and polkit (`pkexec`) at runtime. It reads raw display
+   scanout, not the portal-filtered video. Only authorize a trusted helper; do not run the GUI as root.
 2. Build the server and the SteamVR driver:
 
    ```bash

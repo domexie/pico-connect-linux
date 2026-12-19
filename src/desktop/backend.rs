@@ -51,10 +51,52 @@ pub trait DesktopBackend: Send + Sync {
         false
     }
 
+    /// Direct capture requires an explicit Wayland session and a known panel validator.
+    fn kms_panel(&self) -> Option<KmsPanel> {
+        // Do not infer a privileged capture session from WAYLAND_DISPLAY alone.
+        (matches!(self.name(), "kscreen" | "gnome")
+            && is_gnome_wayland(
+                &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+                &std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
+                false,
+            ))
+        .then_some(KmsPanel)
+    }
+
     /// Output transform name (`Normal`, `90`, `180`, `270`, `Flipped*`) of `output`, for
     /// compositor-native capture/touch paths that must rotate frames themselves.
     fn output_transform(&self, _output: &str) -> Option<String> {
         None
+    }
+}
+
+// GNOME may use the generic KScreen → XRandR → DRM chain. Check the session,
+// not the display detection tool, and preserve Plasma in mixed environments.
+fn is_gnome_wayland(desktop: &str, session: &str, has_display: bool) -> bool {
+    let mut names = desktop.split(':').map(str::trim);
+    (session.eq_ignore_ascii_case("wayland") || (session.is_empty() && has_display))
+        && names.clone().any(|n| n.eq_ignore_ascii_case("gnome"))
+        && !names.any(|n| n.eq_ignore_ascii_case("kde") || n.eq_ignore_ascii_case("plasma"))
+}
+
+#[test]
+fn only_gnome_wayland_enables_session_capabilities() {
+    assert!(is_gnome_wayland("ubuntu:GNOME", "wayland", false));
+    assert!(is_gnome_wayland(" gnome :GNOME-Classic", "", true));
+    assert!(!is_gnome_wayland("GNOME", "x11", true));
+    assert!(!is_gnome_wayland("GNOME", "", false));
+    for desktop in [
+        "KDE",
+        "KDE:Plasma",
+        "Plasma:GNOME",
+        "GNOME:KDE",
+        "GNOME-Classic",
+        "notGNOME",
+        "GNOME-like",
+        "niri",
+        "",
+    ] {
+        assert!(!is_gnome_wayland(desktop, "wayland", true));
     }
 }
 
@@ -156,6 +198,9 @@ impl DesktopBackend for Xrandr {
         display::apply_layout_xrandr(physical)
     }
 }
+
+mod gnome_kms;
+pub use gnome_kms::KmsPanel;
 
 /// Headless / last resort: DRM connectors from sysfs (read-only).
 pub struct Drm;
