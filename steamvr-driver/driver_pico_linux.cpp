@@ -393,11 +393,6 @@ std::string LoadHeadsetModelName() {
     return name;
 }
 
-int64_t NowEpochMs() {
-    auto now = std::chrono::system_clock::now().time_since_epoch();
-    return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
-}
-
 void LoadDriverDisplayConfig(uint32_t& eye_w, uint32_t& eye_h, float& fps,
                              uint32_t& dp_mode, uint32_t& dp_rotation) {
     FILE* f = std::fopen(GetDriverConfigPath().c_str(), "r");
@@ -3019,7 +3014,7 @@ private:
             const int64_t cap_ns = NowNs();
             const int64_t vk_aadt_us =
                 std::chrono::duration_cast<std::chrono::microseconds>(t_fenced - t_submit).count();
-            const int64_t enc_start_ms = NowEpochMs();
+            const int64_t enc_start_ms = NowNs() / 1000000;
             auto t_enc_begin = std::chrono::steady_clock::now();
             bool need_idr = (cur_idr_seq != last_idr_seq_) || (enc_frame_index_ == 0) || enc_sock_reconnected_;
             last_idr_seq_ = cur_idr_seq;
@@ -3030,7 +3025,7 @@ private:
             bool idr_l = false, idr_r = false;
             bool ok_l = nvenc_.EncodeEye(0, need_idr, nal_buf_l_, idr_l);
             bool ok_r = ok_l && nvenc_.EncodeEye(1, need_idr, nal_buf_r_, idr_r);
-            const int64_t enc_finish_ms = NowEpochMs();
+            const int64_t enc_finish_ms = NowNs() / 1000000;
             auto t_enc_end = std::chrono::steady_clock::now();
             const int64_t enc_us =
                 std::chrono::duration_cast<std::chrono::microseconds>(t_enc_end - t_enc_begin).count();

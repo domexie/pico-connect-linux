@@ -6,5 +6,6 @@ pub mod proto;
 pub mod rpc;
 pub mod runtime;
 pub mod session;
+mod stream_clock;
 pub mod transport;
 pub mod vr;

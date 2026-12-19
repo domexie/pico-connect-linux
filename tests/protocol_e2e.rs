@@ -29,17 +29,180 @@ use pico_connect_linux::proto::ps_rpc::{
 };
 use pico_connect_linux::proto::{controller_buttons, event_types, make_event_message};
 use pico_connect_linux::rpc::wire::{
-    RpcMessage, decode_rpc, encode_notify_proto, encode_request_proto, event_cmd, streaming_cmd,
+    RpcMessage, decode_rpc, encode_notify_proto, encode_request_proto, encode_response_proto,
+    event_cmd, streaming_cmd,
 };
 use pico_connect_linux::runtime::{RuntimeState, TrackingControlCmd};
 use pico_connect_linux::session::{PeerSession, ServerConfig};
-use pico_connect_linux::transport::CHANNEL_RPC_MAIN;
-use pico_connect_linux::transport::tcp::spawn_tcp_transport;
+use pico_connect_linux::transport::tcp::{PeerSender, spawn_tcp_transport};
+use pico_connect_linux::transport::{CHANNEL_RPC_MAIN, TransportPacket};
 use pico_connect_linux::vr::face_tracking::FaceTrackingMode;
 use pico_connect_linux::vr::session::{VrFrameSource, VrTrackingHub};
 
+// Periodic host requests can interleave even with the initial switch handshake.
+async fn next_handshake_packet(
+    rx: &mut tokio::sync::mpsc::Receiver<TransportPacket>,
+) -> Option<TransportPacket> {
+    while let Some(pkt) = rx.recv().await {
+        if pkt.channel == CHANNEL_RPC_MAIN
+            && let Ok(RpcMessage::Request(req)) = decode_rpc(pkt.payload.clone())
+            && matches!(
+                req.cmd_id,
+                streaming_cmd::KEEP_ALIVE | streaming_cmd::CLOCK_SYNC
+            )
+        {
+            continue;
+        }
+        return Some(pkt);
+    }
+    None
+}
+
+#[tokio::test]
+async fn host_clock_probes_and_keepalives_after_handshake() {
+    use tokio::sync::mpsc;
+    let (ctrl, mut hmd) = mpsc::channel(16);
+    let (tx, rx) = mpsc::channel(16);
+    let hub = VrTrackingHub::new();
+    let peer = PeerSender::new(ctrl.clone(), ctrl, "test".into(), false);
+    let session = PeerSession::new(ServerConfig::default(), peer, hub.clone());
+    let task = tokio::spawn(session.run(rx, false));
+    let rpc = |payload| TransportPacket {
+        channel: CHANNEL_RPC_MAIN,
+        payload,
+    };
+    let connected = std::time::Instant::now();
+    tx.send(rpc(encode_request_proto(
+        streaming_cmd::CONNECT_PEER_SERVICE,
+        42,
+        &ConnectPeerServiceReq::default(),
+    )))
+    .await
+    .unwrap();
+
+    let mut clocks = Vec::new();
+    let mut hearts = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while clocks.len() < 2 || hearts.len() < 2 {
+        let pkt = tokio::time::timeout_at(deadline, hmd.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pkt.channel, CHANNEL_RPC_MAIN);
+        let RpcMessage::Request(req) = decode_rpc(pkt.payload).unwrap() else {
+            continue;
+        };
+        match req.cmd_id {
+            streaming_cmd::CLOCK_SYNC => {
+                let probe = ClockSyncReq::decode(req.body.as_slice()).unwrap();
+                if clocks.is_empty() {
+                    assert!((90..900).contains(&connected.elapsed().as_millis()));
+                }
+                clocks.push(probe.t1_us);
+                assert_eq!(probe.sequence as usize, clocks.len());
+                // A valid offset, followed by an impossible ten-second processing delay.
+                let remote = probe.t1_us + 5_000_000;
+                let reply = ClockSyncResp {
+                    sequence: probe.sequence,
+                    t1_us: probe.t1_us,
+                    t2_us: remote,
+                    t3_us: if clocks.len() == 1 {
+                        remote
+                    } else {
+                        remote + 10_000_000
+                    },
+                };
+                tx.send(rpc(encode_response_proto(req.request_id, 0, &reply)))
+                    .await
+                    .unwrap();
+            }
+            streaming_cmd::KEEP_ALIVE => {
+                hearts.push(KeepAliveReq::decode(req.body.as_slice()).unwrap().timestamp);
+                assert!((4_500_000..=5_000_000).contains(&hub.snapshot().clock_offset_us));
+            }
+            _ => {}
+        }
+    }
+    assert!((800_000..1_500_000).contains(&(clocks[1] - clocks[0])));
+    assert!((800..1_500).contains(&(hearts[1] - hearts[0])));
+    assert!((700..1_400).contains(&(hearts[0] - clocks[0] / 1_000)));
+    drop(tx);
+    tokio::time::timeout_at(deadline, task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn connect10_only_answers_inbound_clock_sync() {
+    use tokio::sync::mpsc;
+    let (ctrl, mut hmd) = mpsc::channel(16);
+    let (tx, rx) = mpsc::channel(16);
+    let peer = PeerSender::new(ctrl.clone(), ctrl, "test".into(), false);
+    let session = PeerSession::new(ServerConfig::default(), peer, VrTrackingHub::new());
+    let task = tokio::spawn(session.run(rx, false));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let connect = ConnectPeerServiceReq {
+        device_info: Some(DeviceInfo {
+            device_name: "PICO 4".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let probe = ClockSyncReq {
+        sequence: 9,
+        t1_us: 123,
+    };
+    for payload in [
+        encode_request_proto(streaming_cmd::CONNECT_PEER_SERVICE, 42, &connect),
+        encode_request_proto(streaming_cmd::CLOCK_SYNC, 43, &probe),
+    ] {
+        tx.send(TransportPacket {
+            channel: CHANNEL_RPC_MAIN,
+            payload,
+        })
+        .await
+        .unwrap();
+    }
+    let mut answered = false;
+    loop {
+        let pkt = tokio::time::timeout_at(deadline, hmd.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match decode_rpc(pkt.payload).unwrap() {
+            RpcMessage::Request(req) if req.cmd_id == streaming_cmd::CLOCK_SYNC => {
+                panic!("Connect 10.6 does not accept host-initiated ClockSync")
+            }
+            RpcMessage::Response(resp) if resp.request_id == 43 => {
+                let reply = ClockSyncResp::decode(resp.body.as_slice()).unwrap();
+                assert_eq!((reply.sequence, reply.t1_us), (probe.sequence, probe.t1_us));
+                assert!(reply.t2_us > 0 && reply.t3_us >= reply.t2_us);
+                answered = true;
+            }
+            RpcMessage::Request(req) if req.cmd_id == streaming_cmd::KEEP_ALIVE => break,
+            _ => {}
+        }
+    }
+    assert!(answered);
+    drop(tx);
+    tokio::time::timeout_at(deadline, task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
+    // Bound the whole exchange, including switch and VR loops. Periodic RPCs
+    // must never refresh the deadline if an expected response is missing.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    tokio::time::timeout_at(deadline, desktop_and_vr_handshake())
+        .await
+        .expect("desktop and VR handshake timed out");
+}
+
+async fn desktop_and_vr_handshake() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -132,7 +295,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     let mut switch_channel = None;
     let mut got_connect_resp = false;
     for _ in 0..2 {
-        let pkt = tokio::time::timeout(Duration::from_secs(3), hmd_rx.recv())
+        let pkt = tokio::time::timeout(Duration::from_secs(3), next_handshake_packet(&mut hmd_rx))
             .await
             .unwrap()
             .unwrap();
@@ -192,7 +355,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         )
         .await
         .unwrap();
-    let pkt = hmd_rx.recv().await.unwrap();
+    let pkt = next_handshake_packet(&mut hmd_rx).await.unwrap();
     let RpcMessage::Response(resp) = decode_rpc(pkt.payload).unwrap() else {
         panic!("expected KeepAliveResp");
     };
@@ -213,7 +376,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         )
         .await
         .unwrap();
-    let pkt = hmd_rx.recv().await.unwrap();
+    let pkt = next_handshake_packet(&mut hmd_rx).await.unwrap();
     let RpcMessage::Response(resp) = decode_rpc(pkt.payload).unwrap() else {
         panic!("expected ClockSyncResp");
     };
@@ -241,7 +404,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     let mut got_alloc_resp = false;
     let mut got_reset_perm = false;
     for _ in 0..2 {
-        let pkt = tokio::time::timeout(Duration::from_secs(3), hmd_rx.recv())
+        let pkt = tokio::time::timeout(Duration::from_secs(3), next_handshake_packet(&mut hmd_rx))
             .await
             .unwrap()
             .unwrap();
@@ -288,7 +451,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         .send(sw_ch, Bytes::from(perm_em.encode_to_vec()))
         .await
         .unwrap();
-    let pkt = hmd_rx.recv().await.unwrap();
+    let pkt = next_handshake_packet(&mut hmd_rx).await.unwrap();
     assert_eq!(pkt.channel, 1);
     let em = EventMessage::decode(pkt.payload.as_ref()).unwrap();
     assert_eq!(
@@ -322,7 +485,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         .send(sw_ch, Bytes::from(conn_ext_em.encode_to_vec()))
         .await
         .unwrap();
-    let pkt = hmd_rx.recv().await.unwrap();
+    let pkt = next_handshake_packet(&mut hmd_rx).await.unwrap();
     assert_eq!(pkt.channel, 1);
     let em = EventMessage::decode(pkt.payload.as_ref()).unwrap();
     assert_eq!(
@@ -350,7 +513,7 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
         .send(sw_ch, Bytes::from(det_em.encode_to_vec()))
         .await
         .unwrap();
-    let pkt = hmd_rx.recv().await.unwrap();
+    let pkt = next_handshake_packet(&mut hmd_rx).await.unwrap();
     let em = EventMessage::decode(pkt.payload.as_ref()).unwrap();
     assert_eq!(
         String::from_utf8_lossy(&em.event_type),

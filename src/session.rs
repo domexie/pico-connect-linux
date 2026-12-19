@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -89,20 +89,46 @@ use crate::rpc::wire::{
     event_cmd, streaming_cmd,
 };
 use crate::runtime::{ConnectedPeerInfo, RuntimeState, TrackingControlCmd, push_runtime_log};
+use crate::stream_clock::{now_ms, now_us};
 use crate::transport::{CHANNEL_RPC_MAIN, TransportPacket, tcp::PeerSender};
 use crate::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
 use crate::vr::session::{VrFrameSource, VrTrackingHub, spawn_vr_stereo_streamer};
 use crate::vr::steamvr_install::write_driver_full_config;
 
-fn now_us() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as i64
+// Schedule from peer acceptance, not TCP/USB setup; never burst after a stall.
+const SYNC_START: Duration = Duration::from_millis(100);
+const PEER_PERIOD: Duration = Duration::from_secs(1);
+
+fn peer_timer(now: tokio::time::Instant, first: Duration) -> tokio::time::Interval {
+    let mut tick = tokio::time::interval_at(now + first, PEER_PERIOD);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick
 }
 
-fn now_ms() -> i64 {
-    now_us() / 1000
+// Reject stale replies and impossible RTTs. The devices have independent
+// monotonic origins, so a large offset by itself is not an error.
+fn clock_sample(req: &ClockSyncReq, resp: &ClockSyncResp, t4: i64) -> Option<(i64, i64)> {
+    if resp.sequence != req.sequence
+        || resp.t1_us != req.t1_us
+        || req.t1_us <= 0
+        || resp.t2_us <= 0
+        || resp.t3_us < resp.t2_us
+    {
+        return None;
+    }
+    let rtt = t4
+        .checked_sub(req.t1_us)?
+        .checked_sub(resp.t3_us - resp.t2_us)?;
+    if rtt < 0 {
+        return None;
+    }
+    let offset = ((i128::from(resp.t2_us) - i128::from(req.t1_us))
+        + (i128::from(resp.t3_us) - i128::from(t4)))
+        / 2;
+    let offset = i64::try_from(offset).ok()?;
+    // The estimated headset time must fit in a signed pose timestamp.
+    t4.checked_add(offset)?.checked_mul(1_000)?;
+    Some((rtt, offset))
 }
 
 #[derive(Debug, Clone)]
@@ -808,6 +834,7 @@ pub struct PeerSession {
     vr_config_dirty: bool,
     /// Stage 1: Channel 0 `ConnectPeerService` discovery/standby link is active.
     peer_connected: bool,
+    clock_probe: Option<(u32, ClockSyncReq)>,
     /// Stage 2: Headset actually connected via `ConnectToExternalDeviceRequest` (or active stream).
     app_connected: bool,
     /// Set once the session loop has ended: teardown must not publish this session as the
@@ -897,6 +924,7 @@ impl PeerSession {
             vr_driver_fps: vr_fps,
             vr_config_dirty: false,
             peer_connected: false,
+            clock_probe: None,
             app_connected: false,
             closing: false,
             dp_output_released: Arc::new(AtomicBool::new(false)),
@@ -1137,12 +1165,10 @@ impl PeerSession {
         // A headset on the other protocol may neither answer nor hang up. Give up after 8 s
         // so the runtime can redial it the other way.
         let mut waiting_for_switch = initiate_handshake && !self.sender.is_usb();
-        let mut keepalive_tick =
-            tokio::time::interval_at(now + Duration::from_secs(5), Duration::from_secs(5));
+        let mut keepalive_tick = peer_timer(now, PEER_PERIOD);
         let mut usb_retry_tick =
             tokio::time::interval_at(now + Duration::from_millis(400), Duration::from_millis(800));
-        let mut clocksync_tick =
-            tokio::time::interval_at(now + Duration::from_secs(3), Duration::from_secs(3));
+        let mut clocksync_tick = peer_timer(now, SYNC_START);
         let mut joystick_scroll_tick = tokio::time::interval(Duration::from_millis(16));
         let mut dpvr_tick = tokio::time::interval(Duration::from_millis(100));
         dpvr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1202,8 +1228,17 @@ impl PeerSession {
                 pkt = rx.recv() => {
                     match pkt {
                         Some(p) => {
+                            let was_connected = self.peer_connected;
                             if let Err(e) = self.handle_packet(p).await {
                                 warn!(peer = %self.sender.peer_addr(), "packet handling error: {e}");
+                            }
+                            if self.peer_connected != was_connected {
+                                self.clock_probe = None;
+                                if self.peer_connected {
+                                    let connected = tokio::time::Instant::now();
+                                    keepalive_tick = peer_timer(connected, PEER_PERIOD);
+                                    clocksync_tick = peer_timer(connected, SYNC_START);
+                                }
                             }
                         }
                         None => {
@@ -1302,22 +1337,20 @@ impl PeerSession {
                     self.dpvr_param_retry_at = None;
                     self.resend_dpvr_session_param().await;
                 }
-                _ = keepalive_tick.tick() => {
-                    if self.peer_connected {
-                        let req = KeepAliveReq {
-                            timestamp: now_ms(),
-                            service_id: self.cfg.service_id.clone(),
-                            connection_id: self.connection_id.clone(),
-                            service_version: "2.5.6.7".to_string(),
-                        };
-                        let wire = encode_request_proto(
-                            streaming_cmd::KEEP_ALIVE,
-                            self.alloc_req_id(),
-                            &req,
-                        );
-                        if self.sender.try_send_ctrl(CHANNEL_RPC_MAIN, wire).is_err() {
-                            break;
-                        }
+                _ = keepalive_tick.tick(), if self.peer_connected => {
+                    let req = KeepAliveReq {
+                        timestamp: now_ms(),
+                        service_id: self.cfg.service_id.clone(),
+                        connection_id: self.connection_id.clone(),
+                        service_version: "2.5.6.7".to_string(),
+                    };
+                    let wire = encode_request_proto(
+                        streaming_cmd::KEEP_ALIVE,
+                        self.alloc_req_id(),
+                        &req,
+                    );
+                    if self.sender.try_send_ctrl(CHANNEL_RPC_MAIN, wire).is_err() {
+                        break;
                     }
                 }
                 Ok(()) = shared_monitors.changed() => {
@@ -1342,21 +1375,15 @@ impl PeerSession {
                     self.input.tick_joystick_scroll();
                 }
                 // Connect 10.6.6 reports unknown cmd_id 3002. Keep responding to inbound sync.
-                _ = clocksync_tick.tick(), if self.protocol() == PeerProtocol::Modern => {
-                    if self.peer_connected {
-                        let req = ClockSyncReq {
-                            sequence: clock_seq,
-                            t1_us: now_us(),
-                        };
-                        clock_seq = clock_seq.wrapping_add(1);
-                        let wire = encode_request_proto(
-                            streaming_cmd::CLOCK_SYNC,
-                            self.alloc_req_id(),
-                            &req,
-                        );
-                        if self.sender.try_send_ctrl(CHANNEL_RPC_MAIN, wire).is_err() {
-                            break;
-                        }
+                _ = clocksync_tick.tick(), if self.peer_connected && self.protocol() == PeerProtocol::Modern => {
+                    let req = ClockSyncReq { sequence: clock_seq, t1_us: now_us() };
+                    clock_seq = clock_seq.wrapping_add(1);
+                    let id = self.alloc_req_id();
+                    let wire = encode_request_proto(streaming_cmd::CLOCK_SYNC, id, &req);
+                    match self.sender.try_send_ctrl(CHANNEL_RPC_MAIN, wire) {
+                        Ok(true) => self.clock_probe = Some((id, req)),
+                        Ok(false) => trace!("ClockSync skipped: control queue busy"),
+                        Err(_) => break,
                     }
                 }
             }
@@ -2417,7 +2444,25 @@ impl PeerSession {
                 }
             }
             RpcMessage::Response(resp) => {
-                // Check if this is ConnectPeerServiceResp or ClockSyncResp
+                if let Some((_, probe)) = self.clock_probe.take_if(|(id, _)| *id == resp.request_id)
+                {
+                    let t4 = now_us();
+                    if resp.error_code == 0
+                        && let Ok(reply) = ClockSyncResp::decode(resp.body.as_slice())
+                        && let Some((rtt, offset)) = clock_sample(&probe, &reply, t4)
+                    {
+                        self.vr_hub.update_clock_offset(offset);
+                        trace!(
+                            seq = probe.sequence,
+                            rtt_us = rtt,
+                            offset_us = offset,
+                            "ClockSync updated"
+                        );
+                    } else {
+                        debug!(seq = probe.sequence, "invalid ClockSync response ignored");
+                    }
+                    return Ok(());
+                }
                 if let Ok(c) = ConnectPeerServiceResp::decode(resp.body.as_slice())
                     && c.device_info.is_some()
                     && !self.peer_connected
@@ -2455,16 +2500,6 @@ impl PeerSession {
                         ),
                     );
                     self.ensure_switch_channel_allocated().await?;
-                }
-                if let Ok(cs) = ClockSyncResp::decode(resp.body.as_slice())
-                    && cs.t2_us != 0
-                    && cs.t3_us != 0
-                {
-                    let t4 = now_us();
-                    // NTP clock offset: ((t2 - t1) + (t3 - t4)) / 2
-                    let offset = ((cs.t2_us - cs.t1_us) + (cs.t3_us - t4)) / 2;
-                    self.vr_hub.update_clock_offset(offset);
-                    trace!(seq = cs.sequence, offset_us = offset, "ClockSync updated");
                 }
             }
             RpcMessage::Notify { cmd_id, body } => match cmd_id {
@@ -4917,6 +4952,54 @@ fn desktop_stream_bitrate(
     match u32::try_from(requested_kbps) {
         Ok(req) if req > 0 && !unlocked => req.clamp(4_000, limit),
         _ => limit,
+    }
+}
+
+#[cfg(test)]
+mod peer_clock_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn timers_are_relative_to_handshake_and_skip_missed_probes() {
+        let connected = tokio::time::Instant::now() - Duration::from_secs(10);
+        for (first, ms) in [(SYNC_START, 100), (PEER_PERIOD, 1000)] {
+            let mut timer = peer_timer(connected, first);
+            assert_eq!(timer.period(), Duration::from_secs(1));
+            assert_eq!(timer.tick().await, connected + Duration::from_millis(ms));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), timer.tick())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn clock_sync_accepts_different_boot_times_and_rejects_invalid_rtt() {
+        let req = ClockSyncReq {
+            sequence: 7,
+            t1_us: 50_000_000,
+        };
+        let mut resp = ClockSyncResp {
+            sequence: 7,
+            t1_us: req.t1_us,
+            t2_us: 1_000_002,
+            t3_us: 1_000_005,
+        };
+        let t4 = req.t1_us + 7;
+        assert_eq!(clock_sample(&req, &resp, t4), Some((4, -49_000_000)));
+        assert_eq!(clock_sample(&req, &resp, req.t1_us + 2), None);
+        resp.sequence += 1;
+        assert_eq!(clock_sample(&req, &resp, t4), None);
+        resp.sequence = req.sequence;
+        resp.t1_us += 1;
+        assert_eq!(clock_sample(&req, &resp, t4), None);
+        resp.t1_us = req.t1_us;
+        resp.t3_us = resp.t2_us - 1;
+        assert_eq!(clock_sample(&req, &resp, t4), None);
+        resp.t2_us = i64::MAX;
+        resp.t3_us = i64::MAX;
+        assert_eq!(clock_sample(&req, &resp, t4), None);
     }
 }
 

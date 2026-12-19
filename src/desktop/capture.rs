@@ -17,7 +17,7 @@ use std::os::fd::AsRawFd;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -25,6 +25,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
+use super::timing::StageStats;
 use crate::desktop::virtual_display::{PipeWireCrop, PipeWireSource, VirtualDisplayManager};
 use crate::media::dynamic_packet::{
     DynamicExtension, PicoDynamicHeader, PoseHeader, VideoPacketFormat,
@@ -37,21 +38,8 @@ use crate::media::encoder::{
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
 use crate::session::DESKTOP_UNLOCKED_MAX_KBPS;
+use crate::stream_clock::{FrameTiming, StreamTiming, now_ns};
 use crate::transport::tcp::PeerSender;
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-}
-
-fn now_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as i64
-}
 
 /// Drop a leading access unit delimiter (H.265 NAL type 35, H.264 type 9) from an Annex-B
 /// access unit. `h26xparse` inserts one in front of every frame, and the headset looks at the
@@ -90,8 +78,16 @@ pub fn strip_leading_aud(codec: VideoCodecType, au: Bytes) -> Bytes {
 }
 
 fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Bytes) -> Bytes {
-    let t_ms = now_ms();
-    let t_ns = now_ns();
+    package_timed_au(package_type, frame_index, au, FrameTiming::at(now_ns()))
+}
+
+fn package_timed_au(
+    package_type: VideoPacketFormat,
+    frame_index: u32,
+    au: Bytes,
+    timing: FrameTiming,
+) -> Bytes {
+    let t_ns = timing.capture_ns;
     match package_type.wire_type() {
         PackageType::KDynamicExtension => {
             let exts = [
@@ -101,8 +97,8 @@ fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Byt
                     present_time_cost_ns: 0,
                 },
                 DynamicExtension::CodecInfo {
-                    start_timestamp_ms: t_ms,
-                    finish_timestamp_ms: t_ms,
+                    start_timestamp_ms: timing.start_ns / 1_000_000,
+                    finish_timestamp_ms: timing.finish_ns / 1_000_000,
                 },
             ];
             serialize_dynamic_extension_packet(frame_index, &exts, &au)
@@ -114,7 +110,13 @@ fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Byt
                 pose: PoseHeader::identity(),
                 gaze_x: 0.5,
                 gaze_y: 0.5,
-                timestamp_ns: t_ns,
+                // 10.6 expects a headset pose timestamp. Desktop has none;
+                // a PC monotonic time would look like a valid headset uptime.
+                timestamp_ns: if package_type == VideoPacketFormat::Pico4Dynamic {
+                    0
+                } else {
+                    t_ns
+                },
                 stat_encode_start: 0,
                 stat_encode_finish: 0,
                 stat_present_cost: 0,
@@ -795,6 +797,7 @@ pub fn spawn_desktop_video_streamer(
 /// `[VIDEO_DECODE] input_interval_ms_*` statistics).
 #[derive(Default)]
 struct FramePacing {
+    stages: StageStats,
     window_start: Option<Instant>,
     last: Option<Instant>,
     frames: u32,
@@ -828,6 +831,7 @@ impl FramePacing {
                 kbps = (self.bytes as f64 * 8.0 / 1000.0 / secs) as u64,
                 "desktop stream pacing"
             );
+            self.stages.report(display_id);
             *self = FramePacing {
                 last: self.last,
                 ..Default::default()
@@ -1441,7 +1445,7 @@ struct GdpFrames {
 }
 
 impl GdpFrames {
-    fn push(&mut self, data: &[u8]) -> std::io::Result<Vec<Bytes>> {
+    fn push(&mut self, data: &[u8]) -> std::io::Result<Vec<(Bytes, Option<FrameTiming>)>> {
         const HEADER_LEN: usize = 62;
         const BUFFER_TYPE: u16 = 1;
         const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
@@ -1460,9 +1464,12 @@ impl GdpFrames {
             if self.pending.len() < HEADER_LEN + size {
                 break;
             }
-            self.pending.advance(HEADER_LEN);
+            let header = self.pending.split_to(HEADER_LEN);
             if kind == BUFFER_TYPE && size != 0 {
-                frames.push(self.pending.split_to(size).freeze());
+                frames.push((
+                    self.pending.split_to(size).freeze(),
+                    FrameTiming::from_gdp(&header),
+                ));
             } else {
                 self.pending.advance(size);
             }
@@ -1496,6 +1503,7 @@ async fn run_gstreamer_pipewire_capture(
 ) {
     let mut backend = effective_backend(cfg.backend);
     let mut frame_index: u32 = 1;
+    let mut clock = StreamTiming::default();
     let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
     let mut skip_portal_fd = false;
     let mut portal_reopens: u32 = 0;
@@ -1710,15 +1718,19 @@ async fn run_gstreamer_pipewire_capture(
                                         }
                                     }
                                 } else {
-                                    splitter.push(&buf[..n])
+                                    splitter.push(&buf[..n]).into_iter().map(|au| (au, None)).collect()
                                 };
-                                for au in frames {
+                                for (au, timing) in frames {
+                                    let received_ns = now_ns();
+                                    pacing.stages.record(timing, received_ns);
                                     let au = strip_leading_aud(cfg.codec, au);
                                     let au = match hdr_meta {
                                         Some(m) => insert_hevc_cll_sei(au, m.max_cll, m.max_fall),
                                         None => au,
                                     };
-                                    let pkt = package_desktop_au(package_type, frame_index, au);
+                                    let pkt = package_timed_au(
+                                        package_type, frame_index, au, clock.resolve(timing, received_ns),
+                                    );
                                     let ch = video_channel.load(Ordering::Relaxed);
                                     if frames_this_run == 0 {
                                         info!(
@@ -2009,7 +2021,9 @@ async fn run_gstreamer_pipewire_capture(
                         }
                         Ok(n) => {
                             for au in splitter.push(&buf[..n]) {
-                                let pkt = package_desktop_au(package_type, frame_index, au);
+                                let pkt = package_timed_au(
+                                    package_type, frame_index, au, clock.resolve(None, now_ns()),
+                                );
                                 let ch = video_channel.load(Ordering::Relaxed);
                                 if frames_this_run == 0 {
                                     info!(
@@ -2420,6 +2434,105 @@ mod direct_screencopy_tests {
     }
 
     #[test]
+    fn untimed_desktop_packets_use_the_peer_clock() {
+        use crate::media::dynamic_packet::parse_dynamic_extension_packet;
+        let start = crate::stream_clock::now_us();
+        let packet = package_desktop_au(
+            PackageType::KDynamicExtension.into(),
+            17,
+            Bytes::from_static(b"data"),
+        );
+        let end = crate::stream_clock::now_us();
+        let (id, exts, payload) = parse_dynamic_extension_packet(&packet).unwrap();
+        assert_eq!((id, payload), (17, &b"data"[..]));
+        let DynamicExtension::TimeStatics {
+            capture_start_timestamp_ns: ns,
+            ..
+        } = exts[0]
+        else {
+            panic!("missing TimeStatics");
+        };
+        assert!((start..=end).contains(&(ns / 1_000)));
+        assert_eq!(
+            exts[1],
+            DynamicExtension::CodecInfo {
+                start_timestamp_ms: ns / 1_000_000,
+                finish_timestamp_ms: ns / 1_000_000,
+            }
+        );
+    }
+
+    #[test]
+    fn timing_preserves_connect10_desktop_header_and_raw_payload() {
+        let au = Bytes::from_static(b"au");
+        let timing = FrameTiming::at(42_000_000_000);
+        let packet = package_timed_au(VideoPacketFormat::Pico4Dynamic, 3, au.clone(), timing);
+        assert_eq!(&packet[32..40], &0i64.to_be_bytes());
+        assert_eq!(&packet[40..48], &[0, 0, 0, 1, 0, 0, 0, 1]);
+        assert_eq!(&packet[48..], &au[..]);
+        let raw = package_timed_au(PackageType::KRaw.into(), 3, au.clone(), timing);
+        assert_eq!(raw, au);
+    }
+
+    #[test]
+    fn timing_gdp_batch_preserves_monotonic_ns_and_codec_ms() {
+        use crate::media::dynamic_packet::parse_dynamic_extension_packet;
+        let base = 42_000_000_000;
+        let mut stream = vec![];
+        for capture_ns in [base, base + 11_111_111, base + 22_222_222] {
+            let timing = FrameTiming {
+                capture_ns,
+                start_ns: capture_ns + 2_000_000,
+                finish_ns: capture_ns + 6_000_000,
+            };
+            let (start, packed) = timing.offsets().unwrap();
+            let mut packet = gdp_packet(1, b"au");
+            // The raw PTS is relative to the segment and must not appear on the wire.
+            packet[10..18].copy_from_slice(&3_600_000_000_000_000u64.to_be_bytes());
+            packet[26..34].copy_from_slice(&start.to_be_bytes());
+            packet[34..42].copy_from_slice(&packed.to_be_bytes());
+            if capture_ns == base + 22_222_222 {
+                let mut untimed = gdp_packet(1, b"au");
+                untimed[10..42].fill(0xff);
+                stream.extend(untimed);
+            }
+            stream.extend(packet);
+        }
+        let mut gdp = GdpFrames::default();
+        assert!(gdp.push(&stream[..45]).unwrap().is_empty());
+        let frames = gdp.push(&stream[45..]).unwrap();
+        assert_eq!(frames.len(), 4);
+        assert!(frames[2].1.is_none());
+        assert!(frames[3].1.is_some());
+        let mut clock = StreamTiming::default();
+        // All four AUs arrived together. The last sample predates the fallback.
+        let received = base + 31_000_000;
+        let expected = [base, base + 11_111_111, received + 2, received + 3];
+        for (i, (au, timing)) in frames.into_iter().enumerate() {
+            let resolved = clock.resolve(timing, received + i as i64);
+            let packet = package_timed_au(PackageType::KDynamicExtension.into(), 42, au, resolved);
+            let (id, exts, payload) = parse_dynamic_extension_packet(&packet).unwrap();
+            assert_eq!((id, payload), (42, &b"au"[..]));
+            assert_eq!(
+                exts[0],
+                DynamicExtension::TimeStatics {
+                    pose_generated_timestamp_ns: expected[i],
+                    capture_start_timestamp_ns: expected[i],
+                    present_time_cost_ns: 0,
+                }
+            );
+            let ms = expected[i] / 1_000_000;
+            assert_eq!(
+                exts[1],
+                DynamicExtension::CodecInfo {
+                    start_timestamp_ms: if i < 2 { ms + 2 } else { ms },
+                    finish_timestamp_ms: if i < 2 { ms + 6 } else { ms },
+                }
+            );
+        }
+    }
+
+    #[test]
     fn gdp_frames_keep_buffer_boundaries_across_reads() {
         let mut stream = gdp_packet(2, b"video/x-h264"); // caps
         stream.extend(gdp_packet(64, b"stream-start")); // event
@@ -2430,7 +2543,7 @@ mod direct_screencopy_tests {
             let mut gdp = GdpFrames::default();
             let frames: Vec<Bytes> = stream
                 .chunks(chunk)
-                .flat_map(|c| gdp.push(c).unwrap())
+                .flat_map(|c| gdp.push(c).unwrap().into_iter().map(|(au, _)| au))
                 .collect();
             assert_eq!(
                 frames,
@@ -2478,7 +2591,7 @@ mod direct_screencopy_tests {
         let mut gdp = GdpFrames::default();
         let frames: Vec<Bytes> = run(true)
             .chunks(4096)
-            .flat_map(|c| gdp.push(c).unwrap())
+            .flat_map(|c| gdp.push(c).unwrap().into_iter().map(|(au, _)| au))
             .collect();
         assert_eq!(frames.len(), 30);
         assert!(

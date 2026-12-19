@@ -11,7 +11,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -31,6 +31,7 @@ use crate::proto::ps_rpc::{
     DevicePoseEvent, DeviceType, EyeTrackingDataEvent, FacialSimulationDataEvent, FovChangedEvent,
     HandJointLocations, HandJointLocationsEvent, IpdChangedEvent, SideType, ViewLocationsEvent,
 };
+use crate::stream_clock::{FrameTiming, StreamTiming, now_ns};
 use crate::transport::tcp::PeerSender;
 use crate::vr::face_tracking::{
     EyeTrackingSnapshot, FaceTrackingSnapshot, OscFaceForwarder, OscQueryDiscoveryState,
@@ -40,18 +41,40 @@ use crate::vr::steamvr_bridge::{
     ENCODED_MAGIC, EncodedEyePacketHeader, SteamVrShmReader, encoded_socket_path,
 };
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
+// Older installed drivers can still supply Unix capture or codec timestamps.
+// Never mix those with the host monotonic clock or rewrite headset pose time.
+fn pose_timestamp_ns(format: VideoPacketFormat, pose: i64, capture: i64) -> i64 {
+    if pose > 0 {
+        pose
+    } else if format == VideoPacketFormat::Pico4Dynamic {
+        // Connect 10.6 compares this field with its own uptime, not the PC's.
+        0
+    } else {
+        capture
+    }
 }
 
-fn now_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as i64
+fn host_capture_ns(capture: i64, received: i64) -> i64 {
+    if (1..=received).contains(&capture) {
+        capture
+    } else {
+        received
+    }
+}
+
+fn host_encode_ms(start: i64, finish: i64, capture_ns: i64, received_ns: i64) -> (i64, i64) {
+    let capture = capture_ns / 1_000_000;
+    let received = received_ns / 1_000_000;
+    if capture <= start && start <= finish && finish <= received {
+        (start, finish)
+    } else {
+        // The old NVENC bridge measured encode time with system_clock. Keep
+        // the duration when plausible, anchored at the pre-encode capture.
+        let elapsed = finish
+            .checked_sub(start)
+            .filter(|d| *d >= 0 && *d <= received - capture);
+        (capture, capture + elapsed.unwrap_or(0))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1514,6 +1537,7 @@ pub fn spawn_vr_stereo_streamer(
             // the channel was (re)bound and the HMD decoder starts from scratch there.
             let mut last_ch = [0u8; 2];
             let mut awaiting_idr = [true; 2];
+            let mut clocks = [StreamTiming::default(), StreamTiming::default()];
             let mut logged_unbound = false;
             let mut stat_frames_l: u64 = 0;
             let mut stat_bytes_l: u64 = 0;
@@ -1607,16 +1631,17 @@ pub fn spawn_vr_stereo_streamer(
                                 orientation: hdr.orientation,
                                 position: hdr.position,
                             };
-                            let pose_ts = if hdr.pose_ts_ns > 0 {
-                                hdr.pose_ts_ns
-                            } else {
-                                now_ns()
-                            };
-                            let cap_ts = if hdr.capture_ts_ns > 0 {
-                                hdr.capture_ts_ns
-                            } else {
-                                now_ns()
-                            };
+                            let read_ns = now_ns();
+                            let capture_ns = host_capture_ns(hdr.capture_ts_ns, read_ns);
+                            let (start_ms, finish_ms) = host_encode_ms(
+                                hdr.encode_start_ms, hdr.encode_finish_ms, capture_ns, read_ns,
+                            );
+                            let timing = clocks[e].resolve(Some(FrameTiming {
+                                capture_ns,
+                                start_ns: start_ms * 1_000_000,
+                                finish_ns: finish_ms * 1_000_000,
+                            }), read_ns);
+                            let pose_ts = pose_timestamp_ns(package_type, hdr.pose_ts_ns, timing.capture_ns);
 
                             let pkt = match package_type.wire_type() {
                                 PackageType::KDynamicExtension => {
@@ -1624,12 +1649,12 @@ pub fn spawn_vr_stereo_streamer(
                                         DynamicExtension::LayerInfo(pose),
                                         DynamicExtension::TimeStatics {
                                             pose_generated_timestamp_ns: pose_ts,
-                                            capture_start_timestamp_ns: cap_ts,
+                                            capture_start_timestamp_ns: timing.capture_ns,
                                             present_time_cost_ns: 0,
                                         },
                                         DynamicExtension::CodecInfo {
-                                            start_timestamp_ms: hdr.encode_start_ms,
-                                            finish_timestamp_ms: hdr.encode_finish_ms,
+                                            start_timestamp_ms: timing.start_ns / 1_000_000,
+                                            finish_timestamp_ms: timing.finish_ns / 1_000_000,
                                         },
                                         DynamicExtension::GazePoint2D {
                                             x: hdr.gaze[0],
@@ -1818,11 +1843,7 @@ pub fn spawn_vr_stereo_streamer(
                         orientation: snap.hmd.orientation,
                         position: snap.hmd.position,
                     };
-                    let pose_ts = if snap.hmd.timestamp_ns > 0 {
-                        snap.hmd.timestamp_ns
-                    } else {
-                        capture_ns
-                    };
+                    let pose_ts = snap.hmd.timestamp_ns;
                     let left_gaze = if snap.eye.active
                         && (snap.eye.left_gaze_2d[0] != 0.0 || snap.eye.left_gaze_2d[1] != 0.0)
                     {
@@ -1843,7 +1864,7 @@ pub fn spawn_vr_stereo_streamer(
                         && let Some((left_rgba, right_rgba, shm_ts, shm_lg, shm_rg)) =
                             reader.try_read_stereo_rgba(w, h)
                         {
-                            let meta_ts = if shm_ts > 0 { shm_ts } else { capture_ns };
+                            let meta_ts = host_capture_ns(shm_ts, now_ns());
                             let sanitize_gaze = |g: [f32; 2], fallback: [f32; 2]| {
                                 if g[0].is_finite()
                                     && g[1].is_finite()
@@ -1979,6 +2000,7 @@ fn spawn_eye_encode_and_send(
         );
 
         let mut fallback_frame_index: u32 = 1;
+        let mut clock = StreamTiming::default();
         let mut logged_first_sent = false;
         let mut logged_unbound = false;
         let codec = cfg.codec;
@@ -2018,8 +2040,8 @@ fn spawn_eye_encode_and_send(
                         }
                         awaiting_idr = false;
                     }
-                    let t_ms = now_ms();
                     let t_ns = now_ns();
+                    let t_ms = t_ns / 1_000_000;
                     let meta = maybe_meta.unwrap_or_else(|| {
                         let snap = hub.snapshot();
                         let g = if is_left {
@@ -2038,25 +2060,26 @@ fn spawn_eye_encode_and_send(
                                 orientation: snap.hmd.orientation,
                                 position: snap.hmd.position,
                             },
-                            pose_ts: if snap.hmd.timestamp_ns > 0 {
-                                snap.hmd.timestamp_ns
-                            } else {
-                                t_ns
-                            },
+                            pose_ts: snap.hmd.timestamp_ns,
                             capture_ns: t_ns,
                             gaze,
                         }
                     });
                     let frame_index = meta.frame_index;
                     fallback_frame_index = frame_index.wrapping_add(1).max(1);
+                    let timing = clock.resolve(Some(FrameTiming {
+                        capture_ns: meta.capture_ns,
+                        ..FrameTiming::at(t_ns)
+                    }), t_ns);
+                    let pose_ts = pose_timestamp_ns(package_type, meta.pose_ts, timing.capture_ns);
 
                     let pkt = match package_type.wire_type() {
                         PackageType::KDynamicExtension => {
                             let exts = [
                                 DynamicExtension::LayerInfo(meta.pose),
                                 DynamicExtension::TimeStatics {
-                                    pose_generated_timestamp_ns: meta.pose_ts,
-                                    capture_start_timestamp_ns: meta.capture_ns,
+                                    pose_generated_timestamp_ns: pose_ts,
+                                    capture_start_timestamp_ns: timing.capture_ns,
                                     present_time_cost_ns: 0,
                                 },
                                 DynamicExtension::CodecInfo {
@@ -2077,7 +2100,7 @@ fn spawn_eye_encode_and_send(
                                 pose: meta.pose,
                                 gaze_x: meta.gaze[0],
                                 gaze_y: meta.gaze[1],
-                                timestamp_ns: meta.pose_ts,
+                                timestamp_ns: pose_ts,
                                 stat_encode_start: 0,
                                 stat_encode_finish: 0,
                                 stat_present_cost: 0,
@@ -2157,6 +2180,36 @@ fn render_vr_horizon_frame(
 mod tests {
     use super::*;
     use crate::proto::ps_rpc::{HandAimState, HandJointLocation, Pose, Quaternion, Vector};
+
+    #[test]
+    fn connect10_preserves_only_headset_pose_time() {
+        let capture = 123_000_000_000;
+        let format = VideoPacketFormat::Pico4Dynamic;
+        assert_eq!(pose_timestamp_ns(format, 1234, capture), 1234);
+        assert_eq!(pose_timestamp_ns(format, 0, capture), 0);
+        assert_eq!(pose_timestamp_ns(format, -1, capture), 0);
+        let modern = PackageType::KDynamicExtension.into();
+        assert_eq!(pose_timestamp_ns(modern, 1234, capture), 1234);
+        assert_eq!(pose_timestamp_ns(modern, 0, capture), capture);
+    }
+
+    #[test]
+    fn host_timestamps_support_monotonic_and_legacy_drivers() {
+        let capture = 4_000_000_000;
+        let received = capture + 10_000_000;
+        let epoch_ms = 1_800_000_000_000;
+        assert_eq!(host_capture_ns(capture, received), capture);
+        assert_eq!(host_capture_ns(epoch_ms * 1_000_000, received), received);
+        assert_eq!(host_encode_ms(4001, 4008, capture, received), (4001, 4008));
+        assert_eq!(
+            host_encode_ms(epoch_ms, epoch_ms + 7, capture, received),
+            (4000, 4007)
+        );
+        assert_eq!(
+            host_encode_ms(epoch_ms, epoch_ms - 1, capture, received),
+            (4000, 4000)
+        );
+    }
 
     #[test]
     fn seamless_controller_to_hand_and_back_switch() {

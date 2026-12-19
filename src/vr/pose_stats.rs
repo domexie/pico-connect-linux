@@ -1,7 +1,7 @@
 //! Controller pose diagnostics: how often poses arrive, how old they are, and in which frame
 //! the headset reports velocities. Logged every 5 s per hand while poses arrive.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use tracing::info;
 
@@ -71,18 +71,15 @@ pub struct ControllerPoseStats {
 }
 
 impl ControllerPoseStats {
-    /// Record one pose; `clock_offset_us` is headset clock minus PC wall clock.
+    /// Record one pose; `clock_offset_us` is headset clock minus PC monotonic clock.
     pub fn observe(&mut self, hand: &str, pose: &PoseSnapshot, clock_offset_us: i64) {
         if !pose.active {
             return;
         }
         let now = Instant::now();
         let start = *self.window_start.get_or_insert(now);
-        let wall_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as i64;
-        let hmd_now_ns = wall_ns + clock_offset_us * 1000;
+        let hmd_now_ns =
+            i128::from(crate::stream_clock::now_ns()) + i128::from(clock_offset_us) * 1000;
         if let Some((prev, prev_at)) = &self.prev {
             if prev.timestamp_ns == pose.timestamp_ns {
                 self.duplicates += 1;
@@ -105,7 +102,7 @@ impl ControllerPoseStats {
             }
         }
         self.age_ms
-            .add((pose.timestamp_ns - hmd_now_ns) as f64 * 1e-6);
+            .add((i128::from(pose.timestamp_ns) - hmd_now_ns) as f64 * 1e-6);
         self.poses += 1;
         self.prev = Some((pose.clone(), now));
 
