@@ -11,7 +11,7 @@
 //!   - Audio mic channel (`kReceive`, HMD -> PC 48kHz s16le stereo PCM)
 //!   - VR `EventStream` channel (`EventServer`, 6DoF poses, controller buttons, FOV/IPD, haptics)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -25,7 +25,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, trace, warn};
 use uuid::Uuid;
 
-use crate::desktop::capture::spawn_desktop_video_streamer;
+use crate::desktop::capture::{DeliveryStatus, spawn_monitored_desktop_video_streamer};
 use crate::desktop::display::{
     apply_os_display_layout, detect_displays, detect_logical_rects, fill_missing_display_rects,
     set_pico_hmd_outputs_enabled,
@@ -88,7 +88,9 @@ use crate::rpc::wire::{
     RpcMessage, decode_rpc, encode_notify_proto, encode_request_proto, encode_response_proto,
     event_cmd, streaming_cmd,
 };
-use crate::runtime::{ConnectedPeerInfo, RuntimeState, TrackingControlCmd, push_runtime_log};
+use crate::runtime::{
+    ConnectedPeerInfo, DesktopVideoAction, RuntimeState, TrackingControlCmd, push_runtime_log,
+};
 use crate::transport::{CHANNEL_RPC_MAIN, TransportPacket, tcp::PeerSender};
 use crate::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
 use crate::vr::session::{VrFrameSource, VrTrackingHub, spawn_vr_stereo_streamer};
@@ -749,6 +751,303 @@ impl Drop for PortalDialogGuard {
     }
 }
 
+const REBIND_TIMEOUT: Duration = Duration::from_secs(5);
+const REPAIR_COOLDOWN: Duration = Duration::from_secs(60);
+
+// Zero is RPC; 254/255 are reserved. Never truncate an out-of-range wire value.
+fn stream_channel(cc: &ConnectionConfig) -> Option<u8> {
+    u8::try_from(cc.channel)
+        .ok()
+        .filter(|ch| (1..254).contains(ch))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RebindMode {
+    Resync,  // Keep a live encoder and request an IDR on the negotiated channel.
+    Restart, // Full refresh of this display, not the entire session.
+}
+
+type VideoSenders = HashMap<Vec<u8>, (Arc<AtomicU8>, mpsc::Sender<()>)>;
+
+fn rebind_sender(
+    senders: &mut VideoSenders,
+    stream_id: &mut Vec<u8>,
+    new_id: &[u8],
+    remote: u8,
+) -> bool {
+    let Some(live) = senders.remove(stream_id.as_slice()) else {
+        return false;
+    };
+    // A fresh decoder needs an IDR even if the channel number did not change.
+    // Publish the channel before waking the worker. Full means an IDR is pending.
+    live.0.store(remote, Ordering::Relaxed);
+    if matches!(
+        live.1.try_send(()),
+        Err(mpsc::error::TrySendError::Closed(_))
+    ) {
+        return false;
+    }
+    *stream_id = new_id.to_vec();
+    senders.insert(stream_id.clone(), live);
+    true
+}
+
+struct VideoRebind {
+    request: Vec<u8>,
+    display: String,
+    old_id: Vec<u8>,
+    new_id: Vec<u8>,
+    expires: Instant,
+    mode: RebindMode,
+    // Dropping the pending request revokes its unsent control packet.
+    permit: Arc<()>,
+}
+
+impl VideoRebind {
+    fn accepted_channel(
+        &self,
+        resp: &SetStreamingSessionParamResponse,
+        now: Instant,
+    ) -> Option<u8> {
+        if now >= self.expires
+            || resp.request_id != self.request
+            || resp.content_type != StreamingContentType::KStreamingContentDesktop as i32
+            || resp.result.as_ref().is_some_and(|r| r.result_code != 0)
+        {
+            return None;
+        }
+        let mut streams = resp
+            .session_param
+            .as_ref()?
+            .video_streams
+            .iter()
+            .filter(|vs| vs.stream_id == self.new_id);
+        let remote = stream_channel(streams.next()?.connection_config.as_ref()?)?;
+        streams.next().is_none().then_some(remote)
+    }
+}
+
+// Each ordinary request describes the entire desktop. If several starts overlap,
+// an ACK supersedes *earlier* snapshots only. Never rebind ahead of the last ACK.
+#[derive(Default)]
+enum DesktopBinding {
+    #[default]
+    Ready,
+    Setup(VecDeque<Vec<u8>>),
+    Rebinding(VideoRebind),
+}
+
+enum DesktopAck {
+    Apply,
+    Rebind(VideoRebind),
+    Ignore,
+}
+
+impl DesktopBinding {
+    fn setup(&mut self, id: Vec<u8>) {
+        if let Self::Setup(ids) = self {
+            // Bound memory even if a peer keeps changing settings without answering.
+            if ids.len() == 16 {
+                ids.pop_front();
+            }
+            ids.push_back(id);
+        } else {
+            *self = Self::Setup(VecDeque::from([id]));
+        }
+    }
+
+    fn reply(&mut self, resp: &SetStreamingSessionParamResponse) -> DesktopAck {
+        if matches!(self, Self::Rebinding(p) if p.request == resp.request_id)
+            && let Self::Rebinding(p) = std::mem::take(self)
+        {
+            return DesktopAck::Rebind(p);
+        }
+        if resp.content_type != StreamingContentType::KStreamingContentDesktop as i32 {
+            return DesktopAck::Apply;
+        }
+        let Self::Setup(ids) = self else {
+            return DesktopAck::Ignore;
+        };
+        // Preserve ordinary setup for peers that do not echo IDs, but never
+        // unlock proactive rebinding without a correlated response.
+        if resp.request_id.is_empty() {
+            return DesktopAck::Apply;
+        }
+        let Some(i) = ids.iter().position(|id| *id == resp.request_id) else {
+            return DesktopAck::Ignore;
+        };
+        ids.drain(..=i);
+        if ids.is_empty() {
+            *self = Self::Ready;
+        }
+        DesktopAck::Apply
+    }
+
+    fn expire(&mut self, now: Instant) -> Option<VideoRebind> {
+        if matches!(self, Self::Rebinding(p) if now >= p.expires)
+            && let Self::Rebinding(p) = std::mem::take(self)
+        {
+            return Some(p);
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+struct DesktopRepair {
+    binding: DesktopBinding,
+    monitors: HashMap<u8, VideoMonitor>,
+    retry_at: Option<Instant>,
+}
+
+impl DesktopRepair {
+    fn observe(&mut self, channel: u8, enabled: bool) -> watch::Sender<DeliveryStatus> {
+        let (tx, rx) = watch::channel(DeliveryStatus::default());
+        if enabled {
+            self.monitors
+                .entry(channel)
+                .and_modify(|m| m.delivery = rx.clone())
+                .or_insert_with(|| VideoMonitor::new(rx));
+        } else {
+            // Capture uses the closed receiver to bypass optional delivery monitoring.
+            self.monitors.remove(&channel);
+        }
+        tx
+    }
+
+    fn ready(&self, now: Instant) -> bool {
+        matches!(self.binding, DesktopBinding::Ready) && self.retry_at.is_none_or(|at| now >= at)
+    }
+
+    fn reset_feedback(&mut self) {
+        for monitor in self.monitors.values_mut() {
+            monitor.requests.clear();
+            monitor.low = None;
+            monitor.healthy = None;
+        }
+    }
+
+    fn cancel_rebind(&mut self) {
+        if matches!(self.binding, DesktopBinding::Rebinding(_)) {
+            self.binding = DesktopBinding::Ready;
+        }
+        self.reset_feedback();
+    }
+
+    fn cooldown(&mut self, until: Instant) {
+        self.retry_at = self.retry_at.max(Some(until));
+        self.reset_feedback();
+    }
+}
+
+// Only populated for opt-in, modern Wi-Fi streams. TCP resyncs and local IDR
+// requests must not count as headset feedback.
+struct VideoMonitor {
+    delivery: watch::Receiver<DeliveryStatus>,
+    requests: VecDeque<Instant>,
+    sparse_attempted: bool,
+    healthy: Option<Instant>,
+    low: Option<(Instant, Instant)>,
+}
+
+impl VideoMonitor {
+    fn new(delivery: watch::Receiver<DeliveryStatus>) -> Self {
+        Self {
+            delivery,
+            requests: VecDeque::new(),
+            sparse_attempted: false,
+            healthy: None,
+            low: None,
+        }
+    }
+
+    fn feedback(&mut self, now: Instant) -> bool {
+        let times = &mut self.requests;
+        while times
+            .front()
+            .is_some_and(|at| now.duration_since(*at) > Duration::from_secs(30))
+        {
+            times.pop_front();
+        }
+        if times
+            .back()
+            .is_some_and(|at| now.duration_since(*at) < Duration::from_millis(350))
+        {
+            return false;
+        }
+        times.push_back(now);
+        let mut recent = times
+            .iter()
+            .filter(|&&at| now.duration_since(at) <= Duration::from_secs(6));
+        recent
+            .next()
+            .is_some_and(|&first| now.duration_since(first) >= Duration::from_secs(3))
+            && recent.count() >= 7
+    }
+
+    // An idle desktop also produces gaps. Require at least three matching
+    // requests over six seconds around a recent gap, once per display.
+    fn sparse_failure(&self, now: Instant) -> bool {
+        if self.sparse_attempted {
+            return false;
+        }
+        let Some(gap) = self.delivery.borrow().gap else {
+            return false;
+        };
+        let mut recent = self
+            .requests
+            .iter()
+            .copied()
+            .filter(|&t| now.duration_since(t) <= Duration::from_secs(30));
+        let Some(first) = recent.next() else {
+            return false;
+        };
+        let last = *self.requests.back().unwrap();
+        recent.count() >= 2
+            && last.duration_since(first) >= Duration::from_secs(6)
+            && now.duration_since(last) <= Duration::from_secs(6)
+            && gap >= first
+            && now.duration_since(gap) <= Duration::from_secs(12)
+    }
+
+    // Receive FPS alone is not presentation feedback. Require a healthy baseline
+    // and a sustained collapse while the local sender is still delivering frames.
+    fn low_rate(&mut self, fps: i64, now: Instant) -> bool {
+        let active = self.delivery.has_changed().is_ok()
+            && self
+                .delivery
+                .borrow()
+                .active
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1));
+        if active && fps >= 12 {
+            self.healthy = Some(now);
+        }
+        if !active
+            || !(0..=2).contains(&fps)
+            || self
+                .healthy
+                .is_none_or(|t| now.duration_since(t) > Duration::from_secs(15))
+        {
+            self.low = None;
+            return false;
+        }
+        let (start, last) = self.low.get_or_insert((now, now));
+        if now.duration_since(*last) > Duration::from_secs(3) {
+            *start = now;
+        }
+        *last = now;
+        now.duration_since(*start) >= Duration::from_secs(4)
+    }
+}
+
+struct PendingDesktopStream {
+    display_id: String,
+    stream: VideoStream,
+    vch: u8,
+    kf_tx: mpsc::Sender<()>,
+    kf_rx: mpsc::Receiver<()>,
+}
+
 struct ActiveStreamGroup {
     stop_tx: watch::Sender<bool>,
     channels: Vec<u8>,
@@ -795,12 +1094,13 @@ pub struct PeerSession {
     channel_roles: HashMap<u8, ChannelRole>,
     displays: Vec<DisplayInfo>,
     active_desktop: HashMap<String, ActiveStreamGroup>,
+    video_repair: DesktopRepair,
     active_vr: Option<ActiveStreamGroup>,
     active_audio: Option<ActiveStreamGroup>,
     active_audio_streams: Vec<AudioStream>,
     /// Remote TX channel handles keyed by `stream_id`, updated when `SetStreamingSessionParamResponse`
     /// returns the HMD's allocated remote RX channel numbers.
-    video_tx_channels: HashMap<Vec<u8>, (Arc<AtomicU8>, mpsc::Sender<()>)>,
+    video_tx_channels: VideoSenders,
     audio_tx_channels: HashMap<Vec<u8>, Arc<AtomicU8>>,
     vr_driver_width: u32,
     vr_driver_height: u32,
@@ -887,6 +1187,7 @@ impl PeerSession {
             channel_roles: HashMap::new(),
             displays: initial_displays,
             active_desktop: HashMap::new(),
+            video_repair: DesktopRepair::default(),
             active_vr: None,
             active_audio: None,
             active_audio_streams: Vec::new(),
@@ -994,6 +1295,7 @@ impl PeerSession {
                 peer_addr: self.sender.peer_addr().to_string(),
                 is_usb: self.sender.is_usb(),
                 desktop_streaming: !self.active_desktop.is_empty(),
+                desktop_display_ids: self.active_desktop.keys().cloned().collect(),
                 vr_streaming: self.active_vr.is_some(),
             });
         }
@@ -1144,6 +1446,8 @@ impl PeerSession {
         let mut clocksync_tick =
             tokio::time::interval_at(now + Duration::from_secs(3), Duration::from_secs(3));
         let mut joystick_scroll_tick = tokio::time::interval(Duration::from_millis(16));
+        let mut repair_tick = tokio::time::interval(Duration::from_secs(1));
+        repair_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut dpvr_tick = tokio::time::interval(Duration::from_millis(100));
         dpvr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut shared_monitors = self.vdisp_mgr.subscribe_shared();
@@ -1179,6 +1483,7 @@ impl PeerSession {
                 } => {
                     match resync_res {
                         Ok(()) => {
+                            self.video_repair.cooldown(Instant::now() + Duration::from_secs(3));
                             let mut triggered = 0usize;
                             for role in self.channel_roles.values() {
                                 if let ChannelRole::VideoKeyframeFeedback { keyframe_tx } = role {
@@ -1301,6 +1606,16 @@ impl PeerSession {
                 } => {
                     self.dpvr_param_retry_at = None;
                     self.resend_dpvr_session_param().await;
+                }
+                _ = repair_tick.tick(), if !self.video_repair.monitors.is_empty()
+                    || matches!(self.video_repair.binding, DesktopBinding::Rebinding(_)) => {
+                    let now = Instant::now();
+                    self.expire_video_repair(now);
+                    if self.active_vr.is_none() && self.video_repair.ready(now)
+                        && let Some((&ch, _)) = self.video_repair.monitors.iter().find(|(_, m)| m.sparse_failure(now))
+                    {
+                        self.repair_channel(ch, RebindMode::Resync);
+                    }
                 }
                 _ = keepalive_tick.tick() => {
                     if self.peer_connected {
@@ -1703,6 +2018,15 @@ impl PeerSession {
 
     async fn apply_tracking_cmd(&mut self, cmd: TrackingControlCmd) -> anyhow::Result<()> {
         match cmd {
+            TrackingControlCmd::DesktopVideo {
+                session_id,
+                display_id,
+                action,
+            } => {
+                if session_id == self.session_id {
+                    self.manual_video_action(display_id, action);
+                }
+            }
             TrackingControlCmd::SetFaceTracking { enable, mode } => {
                 self.cfg.enable_face_tracking = enable;
                 self.cfg.face_tracking_mode = mode;
@@ -2200,6 +2524,14 @@ impl PeerSession {
             Some(ChannelRole::VideoKeyframeFeedback { keyframe_tx }) => {
                 if let Ok(CONTROL_REQUEST_KEYFRAME) = parse_control_packet(&pkt.payload) {
                     let _ = keyframe_tx.try_send(());
+                    let now = Instant::now();
+                    if self.active_vr.is_none()
+                        && self.video_repair.ready(now)
+                        && let Some(monitor) = self.video_repair.monitors.get_mut(&pkt.channel)
+                        && monitor.feedback(now)
+                    {
+                        self.repair_channel(pkt.channel, RebindMode::Resync);
+                    }
                 }
                 Ok(())
             }
@@ -3009,6 +3341,9 @@ impl PeerSession {
                             "failed to send SetStreamingSessionParamRequest on StopDisplayStreamingRequest"
                         );
                     } else {
+                        if !all_stopped && self.supports_video_rebind() {
+                            self.video_repair.binding.setup(set_req.request_id);
+                        }
                         info!(
                             content_type = next_content_type,
                             remaining_videos = self.desktop_video_streams.len(),
@@ -3576,7 +3911,21 @@ impl PeerSession {
             // ======================== MISC / TELEMETRY ========================
             event_types::SET_STREAMING_SESSION_PARAM_RESP => {
                 if let Ok(resp) = SetStreamingSessionParamResponse::decode(em.contents.as_slice()) {
+                    if self.supports_video_rebind() {
+                        match self.desktop_ack(&resp) {
+                            DesktopAck::Rebind(pending) => {
+                                self.accept_video_repair(pending, &resp);
+                                return Ok(());
+                            }
+                            DesktopAck::Ignore => {
+                                debug!(request = %String::from_utf8_lossy(&resp.request_id), "ignoring stale desktop ACK");
+                                return Ok(());
+                            }
+                            DesktopAck::Apply => {}
+                        }
+                    }
                     info!(
+                        request = %String::from_utf8_lossy(&resp.request_id),
                         content_type = resp.content_type,
                         result = ?resp.result,
                         has_session_param = resp.session_param.is_some(),
@@ -3611,10 +3960,16 @@ impl PeerSession {
                             );
                         }
                     }
+                    if resp.result.as_ref().is_some_and(|r| r.result_code != 0) {
+                        return Ok(());
+                    }
                     if let Some(sp) = resp.session_param {
                         for vs in &sp.video_streams {
                             if let Some(cc) = &vs.connection_config {
-                                let remote_ch = cc.channel as u8;
+                                let Some(remote_ch) = stream_channel(cc) else {
+                                    warn!(channel = cc.channel, "ignoring invalid HMD channel");
+                                    continue;
+                                };
                                 let desc = String::from_utf8_lossy(&vs.description);
                                 let sid = String::from_utf8_lossy(&vs.stream_id);
                                 info!(
@@ -3624,9 +3979,8 @@ impl PeerSession {
                                     dir = cc.direction,
                                     "HMD remote VideoStream channel"
                                 );
-                                if remote_ch > 0
-                                    && let Some((tx_ch, kf_tx)) =
-                                        self.video_tx_channels.get(&vs.stream_id)
+                                if let Some((tx_ch, kf_tx)) =
+                                    self.video_tx_channels.get(&vs.stream_id)
                                 {
                                     let prev = tx_ch.swap(remote_ch, Ordering::Relaxed);
                                     if prev != remote_ch {
@@ -3643,16 +3997,17 @@ impl PeerSession {
                         }
                         for aus in &sp.audio_streams {
                             if let Some(cc) = &aus.connection_config {
-                                let remote_ch = cc.channel as u8;
+                                let Some(remote_ch) = stream_channel(cc) else {
+                                    warn!(channel = cc.channel, "ignoring invalid HMD channel");
+                                    continue;
+                                };
                                 info!(
                                     stream_id = %String::from_utf8_lossy(&aus.stream_id),
                                     remote_ch,
                                     dir = cc.direction,
                                     "HMD remote AudioStream channel"
                                 );
-                                if remote_ch > 0
-                                    && let Some(tx_ch) = self.audio_tx_channels.get(&aus.stream_id)
-                                {
+                                if let Some(tx_ch) = self.audio_tx_channels.get(&aus.stream_id) {
                                     let prev = tx_ch.swap(remote_ch, Ordering::Relaxed);
                                     if prev != remote_ch {
                                         info!(
@@ -3666,22 +4021,21 @@ impl PeerSession {
                         }
                         for es in &sp.event_streams {
                             if let Some(cc) = &es.connection_config {
-                                let remote_ch = cc.channel as u8;
+                                let Some(remote_ch) = stream_channel(cc) else {
+                                    warn!(channel = cc.channel, "ignoring invalid HMD channel");
+                                    continue;
+                                };
                                 info!(
                                     stream_id = %String::from_utf8_lossy(&es.stream_id),
                                     remote_ch,
                                     dir = cc.direction,
                                     "HMD remote EventStream channel"
                                 );
-                                if remote_ch > 0 {
-                                    self.remote_event_channel = Some(remote_ch);
-                                }
-                                if remote_ch > 0
-                                    && (resp.content_type
-                                        == StreamingContentType::KStreamingContentSteamVrApp as i32
-                                        || resp.content_type
-                                            == StreamingContentType::KStreamingContentOpenXrApp
-                                                as i32)
+                                self.remote_event_channel = Some(remote_ch);
+                                if resp.content_type
+                                    == StreamingContentType::KStreamingContentSteamVrApp as i32
+                                    || resp.content_type
+                                        == StreamingContentType::KStreamingContentOpenXrApp as i32
                                 {
                                     let prev = self.vr_event_channel;
                                     self.vr_event_channel = Some(remote_ch);
@@ -3745,6 +4099,20 @@ impl PeerSession {
                 if let Ok(ev) =
                     UpdateDesktopStreamingStatisticsEvent::decode(em.contents.as_slice())
                 {
+                    let now = Instant::now();
+                    if self.active_vr.is_none()
+                        && self.active_desktop.len() == 1
+                        && self.video_repair.ready(now)
+                        && let Some((id, group)) = self.active_desktop.iter().next()
+                        && let [ch] = group.channels.as_slice()
+                        && let Some(monitor) = self.video_repair.monitors.get_mut(ch)
+                        && let [stream] = ev.video_stream_stats.as_slice()
+                        && (stream.description.is_empty() || stream.description == id.as_bytes())
+                        && monitor.low_rate(ev.frame_rate.max(stream.frame_rate), now)
+                    {
+                        warn!(display = %id, fps = ev.frame_rate, "low HMD frame rate despite active desktop video");
+                        self.request_video_repair(id.clone(), RebindMode::Restart);
+                    }
                     trace!(
                         fps = ev.frame_rate,
                         bitrate = ev.bitrate_kbps,
@@ -3849,17 +4217,7 @@ impl PeerSession {
     ) -> anyhow::Result<Vec<DisplayStreamingParam>> {
         let mut owned_channels = Vec::new();
         let mut applied_params = Vec::new();
-        let mut new_video_streams: Vec<(String, VideoStream)> = Vec::new();
-
-        struct PendingDesktopStream {
-            display_id: String,
-            stream_id: Vec<u8>,
-            vch: u8,
-            tx_ch: Arc<AtomicU8>,
-            kf_tx: mpsc::Sender<()>,
-            enc_cfg: VideoEncoderConfig,
-            kf_rx: mpsc::Receiver<()>,
-        }
+        self.video_repair.cancel_rebind();
         let mut pending_videos: Vec<PendingDesktopStream> = Vec::new();
 
         // On Wayland, trigger physical monitor ScreenCast portal in the background if not already
@@ -3902,6 +4260,7 @@ impl PeerSession {
                 let _ = prev.stop_tx.send(true);
                 for ch in prev.channels {
                     self.channel_roles.remove(&ch);
+                    self.video_repair.monitors.remove(&ch);
                 }
             }
             if let Some(old_vs) = self.desktop_video_streams.remove(&p.display_id) {
@@ -3920,13 +4279,6 @@ impl PeerSession {
                 }
             };
             owned_channels.push(vch);
-            let (kf_tx, kf_rx) = mpsc::channel(8);
-            self.channel_roles.insert(
-                vch,
-                ChannelRole::VideoKeyframeFeedback {
-                    keyframe_tx: kf_tx.clone(),
-                },
-            );
 
             // Aspect-preserving clamp to <= 4096 (and never upscale above actual PipeWire capture
             // resolution, which wastes GPU/CPU bandwidth and adds latency with zero detail gain).
@@ -3999,9 +4351,8 @@ impl PeerSession {
                 "desktop stream bitrate"
             );
 
-            let stream_id = Uuid::new_v4().to_string().into_bytes();
             let vs = VideoStream {
-                stream_id: stream_id.clone(),
+                stream_id: Uuid::new_v4().to_string().into_bytes(),
                 description: p.display_id.as_bytes().to_vec(),
                 video_codec_config: Some(self.wire_codec_config(VideoCodecConfig {
                     video_codec_type: self.cfg.codec as i32,
@@ -4036,27 +4387,7 @@ impl PeerSession {
                 depth_layout_mode: 0,
                 alpha_transmission_mode: 0,
             };
-            new_video_streams.push((p.display_id.clone(), vs));
-
-            let enc_cfg = VideoEncoderConfig {
-                width,
-                height,
-                fps,
-                bitrate_kbps: bitrate,
-                codec: self.cfg.codec,
-                backend: self.cfg.encoder_backend,
-                gop: fps,
-                bit_depth_10: false,
-            };
-            pending_videos.push(PendingDesktopStream {
-                display_id: p.display_id.clone(),
-                stream_id,
-                vch,
-                tx_ch: Arc::new(AtomicU8::new(vch)),
-                kf_tx,
-                enc_cfg,
-                kf_rx,
-            });
+            pending_videos.push(self.prepare_desktop_video(p.display_id.clone(), vs, vch));
 
             let mut ap = p.clone();
             ap.resolution = Some(Resolution {
@@ -4125,9 +4456,7 @@ impl PeerSession {
         // Build complete active desktop VideoStream list (existing + newly requested displays)
         let mut all_video_streams: Vec<VideoStream> =
             self.desktop_video_streams.values().cloned().collect();
-        for (_, vs) in &new_video_streams {
-            all_video_streams.push(vs.clone());
-        }
+        all_video_streams.extend(pending_videos.iter().map(|pv| pv.stream.clone()));
 
         let session_param = SessionParam {
             session_id,
@@ -4167,47 +4496,14 @@ impl PeerSession {
             return Err(e);
         }
 
-        self.desktop_event_stream = Some(desktop_event_stream);
-        for (disp_id, vs) in new_video_streams {
-            self.desktop_video_streams.insert(disp_id, vs);
+        if self.supports_video_rebind() {
+            self.video_repair.binding.setup(set_req.request_id);
         }
+        self.desktop_event_stream = Some(desktop_event_stream);
 
         // Spawn video & audio pipelines after SetStreamingSessionParamRequest succeeds
         for pv in pending_videos {
-            self.video_tx_channels
-                .insert(pv.stream_id, (Arc::clone(&pv.tx_ch), pv.kf_tx));
-            let (d_stop_tx, d_stop_rx) = watch::channel(false);
-            spawn_desktop_video_streamer(
-                pv.display_id.clone(),
-                self.displays
-                    .iter()
-                    .find(|d| {
-                        d.display_id == pv.display_id
-                            && d.display_type
-                                == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical as i32
-                    })
-                    .map(|d| d.display_name.clone()),
-                pv.tx_ch,
-                self.cfg.video_packet_format(self.protocol()),
-                self.cfg.capture_source,
-                self.vdisp_mgr.clone(),
-                pv.enc_cfg,
-                self.sender.clone(),
-                pv.kf_rx,
-                d_stop_rx,
-            );
-            if let Some(prev) = self.active_desktop.insert(
-                pv.display_id,
-                ActiveStreamGroup {
-                    stop_tx: d_stop_tx,
-                    channels: vec![pv.vch],
-                },
-            ) {
-                let _ = prev.stop_tx.send(true);
-                for ch in prev.channels {
-                    self.channel_roles.remove(&ch);
-                }
-            }
+            self.launch_desktop_video(pv.vch, pv);
         }
         if let Some(pa) = pending_audio {
             self.activate_pending_audio(pa);
@@ -4219,10 +4515,341 @@ impl PeerSession {
         Ok(applied_params)
     }
 
+    fn supports_video_rebind(&self) -> bool {
+        DesktopVideoAction::Rebind.supported(self.protocol(), self.sender.is_usb())
+    }
+
+    fn prepare_desktop_video(
+        &mut self,
+        display_id: String,
+        stream: VideoStream,
+        vch: u8,
+    ) -> PendingDesktopStream {
+        let (kf_tx, kf_rx) = mpsc::channel(8);
+        self.channel_roles.insert(
+            vch,
+            ChannelRole::VideoKeyframeFeedback {
+                keyframe_tx: kf_tx.clone(),
+            },
+        );
+        PendingDesktopStream {
+            display_id,
+            stream,
+            vch,
+            kf_tx,
+            kf_rx,
+        }
+    }
+
+    fn launch_desktop_video(&mut self, remote: u8, pv: PendingDesktopStream) {
+        // Both initial and replacement workers use the same locally negotiated settings.
+        let vc = pv
+            .stream
+            .video_codec_config
+            .as_ref()
+            .expect("local desktop codec");
+        let enc_cfg = VideoEncoderConfig {
+            width: vc.width as u32,
+            height: vc.height as u32,
+            fps: vc.fps as u32,
+            bitrate_kbps: vc.bitrate_kbps as u32,
+            codec: vc.video_codec_type(),
+            backend: self.cfg.encoder_backend,
+            gop: vc.fps as u32, // 10.6 omits GOP on the wire; local GOP still follows FPS.
+            bit_depth_10: false,
+        };
+        let stream_id = pv.stream.stream_id.clone();
+        if let Some(old) = self
+            .desktop_video_streams
+            .insert(pv.display_id.clone(), pv.stream)
+        {
+            self.video_tx_channels.remove(&old.stream_id);
+        }
+        let tx_ch = Arc::new(AtomicU8::new(remote));
+        self.video_tx_channels
+            .insert(stream_id, (tx_ch.clone(), pv.kf_tx));
+        let (d_stop_tx, d_stop_rx) = watch::channel(false);
+        let auto = self.supports_video_rebind()
+            && std::env::var("PICO_AUTO_VIDEO_REPAIR").as_deref() == Ok("1");
+        let delivery_tx = self.video_repair.observe(pv.vch, auto);
+        spawn_monitored_desktop_video_streamer(
+            pv.display_id.clone(),
+            self.displays
+                .iter()
+                .find(|d| {
+                    d.display_id == pv.display_id
+                        && d.display_type
+                            == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical
+                                as i32
+                })
+                .map(|d| d.display_name.clone()),
+            tx_ch,
+            self.cfg.video_packet_format(self.protocol()),
+            self.cfg.capture_source,
+            self.vdisp_mgr.clone(),
+            enc_cfg,
+            self.sender.clone(),
+            pv.kf_rx,
+            d_stop_rx,
+            delivery_tx,
+        );
+        if let Some(prev) = self.active_desktop.insert(
+            pv.display_id,
+            ActiveStreamGroup {
+                stop_tx: d_stop_tx,
+                channels: vec![pv.vch],
+            },
+        ) {
+            let _ = prev.stop_tx.send(true);
+            for ch in prev.channels {
+                if ch != pv.vch {
+                    self.channel_roles.remove(&ch);
+                    self.video_repair.monitors.remove(&ch);
+                }
+            }
+        }
+    }
+
+    fn manual_video_action(&mut self, display: String, action: DesktopVideoAction) {
+        let now = Instant::now();
+        self.expire_video_repair(now);
+        if self.closing
+            || self.active_vr.is_some()
+            || !self.active_desktop.contains_key(&display)
+            || !action.supported(self.protocol(), self.sender.is_usb())
+            || matches!(self.video_repair.binding, DesktopBinding::Rebinding(_))
+        {
+            push_runtime_log(
+                &self.status,
+                format!("Desktop video action unavailable: {display}"),
+            );
+            return;
+        }
+        let Some(vs) = self.desktop_video_streams.get(&display) else {
+            return;
+        };
+        let Some((tx, keyframes)) = self.video_tx_channels.get(&vs.stream_id) else {
+            return;
+        };
+        self.video_repair.cooldown(now + REPAIR_COOLDOWN);
+        match action {
+            DesktopVideoAction::Keyframe => {
+                let queued = keyframes.try_send(()).is_ok();
+                push_runtime_log(
+                    &self.status,
+                    format!("Keyframe ({display}): queued={queued}"),
+                );
+            }
+            DesktopVideoAction::Restart => {
+                self.restart_desktop_pipeline(
+                    display,
+                    vs.stream_id.clone(),
+                    tx.load(Ordering::Relaxed),
+                );
+            }
+            DesktopVideoAction::Rebind => self.request_video_repair(display, RebindMode::Resync),
+            DesktopVideoAction::Refresh => self.request_video_repair(display, RebindMode::Restart),
+        }
+    }
+
+    fn repair_channel(&mut self, channel: u8, mode: RebindMode) {
+        if let Some((id, _)) = self
+            .active_desktop
+            .iter()
+            .find(|(_, g)| g.channels.contains(&channel))
+        {
+            self.request_video_repair(id.clone(), mode);
+        }
+    }
+
+    fn request_video_repair(&mut self, display: String, mode: RebindMode) {
+        if self.closing || self.active_vr.is_some() || !self.supports_video_rebind() {
+            return;
+        }
+        if !matches!(self.video_repair.binding, DesktopBinding::Ready) {
+            push_runtime_log(
+                &self.status,
+                format!("Video rebind skipped ({display}): waiting for desktop ACK"),
+            );
+            return;
+        }
+        let (Some(session_id), Some(event), Some(channel), Some(old)) = (
+            self.desktop_session_id.clone(),
+            self.desktop_event_stream.clone(),
+            self.remote_switch_channel.or(self.local_switch_channel),
+            self.desktop_video_streams.get(&display),
+        ) else {
+            return;
+        };
+        let now = Instant::now();
+        let pending = VideoRebind {
+            display,
+            request: Uuid::new_v4().to_string().into_bytes(),
+            old_id: old.stream_id.clone(),
+            new_id: Uuid::new_v4().to_string().into_bytes(),
+            expires: now + REBIND_TIMEOUT,
+            mode,
+            permit: Arc::new(()),
+        };
+        // Only the proposed ID changes. Keep the original ID and sender live until ACK.
+        let mut streams = self.desktop_video_streams.clone();
+        streams.get_mut(&pending.display).unwrap().stream_id = pending.new_id.clone();
+        let req = SetStreamingSessionParamRequest {
+            request_id: pending.request.clone(),
+            content_type: StreamingContentType::KStreamingContentDesktop as i32,
+            session_param: Some(SessionParam {
+                session_id,
+                description: b"desktop".to_vec(),
+                connection_type: self.connection_type() as i32,
+                audio_streams: self.active_audio_streams.clone(),
+                video_streams: streams.into_values().collect(),
+                event_streams: vec![event],
+                udp_probe: None,
+            }),
+            config_json: self
+                .cfg
+                .connection_config_json(self.dp_announced)
+                .into_bytes(),
+            audio_config: Vec::new(),
+        };
+        let event = make_event_message(event_types::SET_STREAMING_SESSION_PARAM_REQ, &req);
+        self.video_repair.cooldown(now + REPAIR_COOLDOWN);
+        if let Err(e) = self.sender.try_send_rebind(
+            channel,
+            Bytes::from(event.encode_to_vec()),
+            pending.expires,
+            &pending.permit,
+        ) {
+            self.retain_video_stream(&pending, &e.to_string());
+            return;
+        }
+        if let Some(ch) = old.connection_config.as_ref().and_then(stream_channel)
+            && let Some(monitor) = self.video_repair.monitors.get_mut(&ch)
+        {
+            monitor.sparse_attempted = true;
+        }
+        info!(display = %pending.display, request = %String::from_utf8_lossy(&pending.request), ?mode,
+            "requested desktop video rebind; retaining current sender until ACK");
+        self.video_repair.binding = DesktopBinding::Rebinding(pending);
+    }
+
+    fn retain_video_stream(&self, pending: &VideoRebind, reason: &str) {
+        if let Some((_, tx)) = self.video_tx_channels.get(&pending.old_id) {
+            let _ = tx.try_send(());
+        }
+        warn!(display = %pending.display, reason, "desktop video rebind failed; keeping original stream");
+        push_runtime_log(
+            &self.status,
+            format!("Video refresh failed ({}): {reason}", pending.display),
+        );
+    }
+
+    fn expire_video_repair(&mut self, now: Instant) {
+        if let Some(expired) = self.video_repair.binding.expire(now) {
+            self.retain_video_stream(&expired, "HMD timeout");
+        }
+    }
+
+    fn desktop_ack(&mut self, resp: &SetStreamingSessionParamResponse) -> DesktopAck {
+        if matches!(self.video_repair.binding, DesktopBinding::Setup(_))
+            && resp.content_type == StreamingContentType::KStreamingContentDesktop as i32
+            && let Some(sp) = &resp.session_param
+        {
+            if !sp.session_id.is_empty() && self.desktop_session_id.as_ref() != Some(&sp.session_id)
+            {
+                return DesktopAck::Ignore;
+            }
+            // A peer omitting the ID must at least name the currently active streams.
+            if resp.request_id.is_empty()
+                && (sp.video_streams.is_empty()
+                    || sp
+                        .video_streams
+                        .iter()
+                        .any(|vs| !self.video_tx_channels.contains_key(&vs.stream_id)))
+            {
+                return DesktopAck::Ignore;
+            }
+        }
+        self.video_repair.binding.reply(resp)
+    }
+
+    fn accept_video_repair(
+        &mut self,
+        pending: VideoRebind,
+        resp: &SetStreamingSessionParamResponse,
+    ) {
+        let Some(remote) = pending
+            .accepted_channel(resp, Instant::now())
+            .filter(|&ch| {
+                self.remote_switch_channel.or(self.local_switch_channel) != Some(ch)
+                    && self.remote_event_channel.or(self.desktop_event_channel) != Some(ch)
+                    && !self
+                        .audio_tx_channels
+                        .values()
+                        .any(|tx| tx.load(Ordering::Relaxed) == ch)
+                    && !self.video_tx_channels.iter().any(|(id, (tx, _))| {
+                        id != &pending.old_id && tx.load(Ordering::Relaxed) == ch
+                    })
+                    && resp.session_param.as_ref().is_some_and(|sp| {
+                        sp.session_id.is_empty()
+                            || self.desktop_session_id.as_ref() == Some(&sp.session_id)
+                    })
+            })
+        else {
+            self.retain_video_stream(&pending, "invalid, expired or rejected HMD binding");
+            return;
+        };
+        let Some(vs) = self.desktop_video_streams.get_mut(&pending.display) else {
+            return;
+        };
+        if vs.stream_id != pending.old_id || self.active_vr.is_some() {
+            return;
+        }
+        let keep = pending.mode == RebindMode::Resync
+            && rebind_sender(
+                &mut self.video_tx_channels,
+                &mut vs.stream_id,
+                &pending.new_id,
+                remote,
+            );
+        info!(display = %pending.display, remote, keep, mode = ?pending.mode, "HMD accepted desktop video rebind");
+        if keep {
+            push_runtime_log(
+                &self.status,
+                format!(
+                    "Video rebind accepted, keyframe requested: {}",
+                    pending.display
+                ),
+            );
+        } else {
+            self.restart_desktop_pipeline(pending.display, pending.new_id, remote);
+        }
+    }
+
+    fn restart_desktop_pipeline(&mut self, display_id: String, stream_id: Vec<u8>, remote: u8) {
+        let Some(mut vs) = self.desktop_video_streams.get(&display_id).cloned() else {
+            return;
+        };
+        let Some(vch) = vs.connection_config.as_ref().and_then(stream_channel) else {
+            return;
+        };
+        if let Some(old) = self.active_desktop.remove(&display_id) {
+            let _ = old.stop_tx.send(true);
+        }
+        vs.stream_id = stream_id;
+        push_runtime_log(
+            &self.status,
+            format!("Restarting desktop video: {display_id}"),
+        );
+        let pv = self.prepare_desktop_video(display_id, vs, vch);
+        self.launch_desktop_video(remote, pv);
+    }
+
     async fn start_vr_streaming(
         &mut self,
         content_type: StreamingContentType,
     ) -> anyhow::Result<()> {
+        self.video_repair.cancel_rebind();
         self.stop_vr_streaming();
         let (stop_tx, stop_rx) = watch::channel(false);
         let mut owned_channels = Vec::new();
@@ -4776,6 +5403,7 @@ impl PeerSession {
     /// subsequent `StartDisplayStreamingRequest` calls within the same headset connection never
     /// fail with `268436501: Invalid Stream ID`.
     fn stop_desktop_video_only(&mut self, display_ids: Option<&[String]>) {
+        self.video_repair.cancel_rebind();
         let mut stopped_any = false;
         match display_ids {
             Some(ids) => {
@@ -4787,6 +5415,7 @@ impl PeerSession {
                         let _ = grp.stop_tx.send(true);
                         for ch in grp.channels {
                             self.channel_roles.remove(&ch);
+                            self.video_repair.monitors.remove(&ch);
                         }
                         stopped_any = true;
                     }
@@ -4807,6 +5436,7 @@ impl PeerSession {
         }
         // The click-release timer is disabled once the last display stops.
         if stopped_any && self.active_desktop.is_empty() {
+            self.video_repair = DesktopRepair::default();
             self.input.release_buttons();
         }
         if stopped_any && self.app_connected {
@@ -4815,6 +5445,7 @@ impl PeerSession {
     }
 
     fn stop_desktop_streaming(&mut self) {
+        self.video_repair = DesktopRepair::default();
         self.input.release_buttons();
         if let Some(ch) = self.desktop_event_channel.take() {
             self.channel_roles.remove(&ch);
@@ -4917,6 +5548,244 @@ fn desktop_stream_bitrate(
     match u32::try_from(requested_kbps) {
         Ok(req) if req > 0 && !unlocked => req.clamp(4_000, limit),
         _ => limit,
+    }
+}
+
+#[cfg(test)]
+mod desktop_repair_tests {
+    use super::*;
+
+    fn pending(request: u8, at: Instant) -> VideoRebind {
+        VideoRebind {
+            request: vec![request],
+            display: "A".into(),
+            old_id: vec![1],
+            new_id: vec![2],
+            expires: at + REBIND_TIMEOUT,
+            mode: RebindMode::Resync,
+            permit: Arc::new(()),
+        }
+    }
+
+    fn ack(request: u8) -> SetStreamingSessionParamResponse {
+        SetStreamingSessionParamResponse {
+            request_id: vec![request],
+            content_type: StreamingContentType::KStreamingContentDesktop as i32,
+            session_param: Some(SessionParam {
+                video_streams: vec![VideoStream {
+                    stream_id: vec![2],
+                    connection_config: Some(ConnectionConfig {
+                        channel: 5,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_modern_wifi_can_rebind_but_local_actions_work_everywhere() {
+        use DesktopVideoAction::*;
+        for protocol in [PeerProtocol::Connect10, PeerProtocol::Modern] {
+            for usb in [true, false] {
+                assert!(Keyframe.supported(protocol, usb) && Restart.supported(protocol, usb));
+                let supported = protocol == PeerProtocol::Modern && !usb;
+                assert_eq!(Rebind.supported(protocol, usb), supported);
+                assert_eq!(Refresh.supported(protocol, usb), supported);
+            }
+        }
+    }
+
+    #[test]
+    fn initial_and_added_display_acks_serialize_rebinding() {
+        let now = Instant::now();
+        let mut r = DesktopRepair::default();
+        r.binding.setup(vec![10]);
+        r.binding.setup(vec![11]);
+        assert!(!r.ready(now));
+        assert!(matches!(r.binding.reply(&ack(10)), DesktopAck::Apply));
+        assert!(!r.ready(now));
+        assert!(matches!(r.binding.reply(&ack(10)), DesktopAck::Ignore));
+        assert!(matches!(r.binding.reply(&ack(11)), DesktopAck::Apply));
+        assert!(r.ready(now));
+        r.binding = DesktopBinding::Rebinding(pending(12, now));
+        let mut missing_id = ack(12);
+        missing_id.request_id.clear();
+        assert!(matches!(r.binding.reply(&missing_id), DesktopAck::Ignore));
+        assert!(matches!(r.binding.reply(&ack(11)), DesktopAck::Ignore));
+        assert!(!r.ready(now));
+        assert!(matches!(r.binding.reply(&ack(12)), DesktopAck::Rebind(_)));
+        assert!(matches!(r.binding.reply(&ack(12)), DesktopAck::Ignore));
+        assert!(r.ready(now));
+    }
+
+    #[test]
+    fn newer_desktop_snapshot_supersedes_pending_rebind_and_older_setup() {
+        let p = pending(3, Instant::now());
+        let token = Arc::downgrade(&p.permit);
+        let mut binding = DesktopBinding::Rebinding(p);
+        binding.setup(vec![4]);
+        binding.setup(vec![5]);
+        assert!(token.upgrade().is_none());
+        assert!(matches!(binding.reply(&ack(3)), DesktopAck::Ignore));
+        assert!(matches!(binding.reply(&ack(5)), DesktopAck::Apply));
+        assert!(matches!(binding.reply(&ack(4)), DesktopAck::Ignore));
+        assert!(matches!(binding, DesktopBinding::Ready));
+    }
+
+    #[test]
+    fn timeout_and_display_changes_revoke_the_unsent_request_and_isolate_late_acks() {
+        let now = Instant::now();
+        let mut r = DesktopRepair::default();
+        for request in [3, 4] {
+            let p = pending(request, now);
+            let token = Arc::downgrade(&p.permit);
+            r.binding = DesktopBinding::Rebinding(p);
+            assert!(r.binding.expire(now).is_none());
+            if request == 3 {
+                assert!(r.binding.expire(now + REBIND_TIMEOUT).is_some());
+            } else {
+                r.cancel_rebind();
+            }
+            assert!(token.upgrade().is_none());
+            assert!(matches!(r.binding.reply(&ack(request)), DesktopAck::Ignore));
+        }
+    }
+
+    #[test]
+    fn rebind_requires_timely_matching_success_and_a_unique_valid_channel() {
+        let now = Instant::now();
+        let p = pending(3, now);
+        assert_eq!(p.accepted_channel(&ack(3), now), Some(5));
+        assert_eq!(p.accepted_channel(&ack(4), now), None);
+        assert_eq!(p.accepted_channel(&ack(3), p.expires), None);
+        let mut resp = ack(3);
+        resp.result = Some(crate::proto::ps_rpc::Result {
+            result_code: 1,
+            ..Default::default()
+        });
+        assert_eq!(p.accepted_channel(&resp, now), None);
+        let mut resp = ack(3);
+        let streams = &mut resp.session_param.as_mut().unwrap().video_streams;
+        streams.push(streams[0].clone());
+        assert_eq!(p.accepted_channel(&resp, now), None);
+        for ch in [0, 254, 255, 256, 261, u32::MAX] {
+            let mut resp = ack(3);
+            resp.session_param.as_mut().unwrap().video_streams[0]
+                .connection_config
+                .as_mut()
+                .unwrap()
+                .channel = ch;
+            assert_eq!(p.accepted_channel(&resp, now), None);
+        }
+    }
+
+    #[test]
+    fn rebind_preserves_encoder_and_requests_idr_even_on_same_channel() {
+        let ch = Arc::new(AtomicU8::new(5));
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut id = vec![1];
+        let mut senders = HashMap::from([(id.clone(), (ch.clone(), tx))]);
+        for (next, remote) in [(2, 5), (3, 7), (4, 8)] {
+            if next == 4 {
+                senders[&id].1.try_send(()).unwrap(); // full queue already has an IDR
+            }
+            assert!(rebind_sender(&mut senders, &mut id, &[next], remote));
+            assert_eq!(id, vec![next]);
+            assert_eq!(senders.len(), 1);
+            assert!(Arc::ptr_eq(&senders[&id].0, &ch));
+            assert_eq!(ch.load(Ordering::Relaxed), remote);
+            assert_eq!(rx.try_recv(), Ok(()));
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        }
+        drop(rx);
+        // No encoder to consume the IDR: the caller must launch a new pipeline.
+        assert!(!rebind_sender(&mut senders, &mut id, &[5], 9));
+        assert!(senders.is_empty());
+    }
+
+    #[test]
+    fn disabled_automatic_repair_keeps_no_delivery_observer() {
+        let mut r = DesktopRepair::default();
+        assert!(r.observe(5, false).is_closed());
+        assert!(r.monitors.is_empty());
+        let tx = r.observe(5, true);
+        assert!(!tx.is_closed());
+        assert!(r.observe(5, false).is_closed());
+        assert!(tx.is_closed());
+        assert!(r.monitors.is_empty());
+    }
+
+    #[test]
+    fn feedback_is_per_channel_debounced_and_interrupted_by_congestion() {
+        let now = Instant::now();
+        let mut r = DesktopRepair::default();
+        let _a = r.observe(5, true);
+        let _b = r.observe(6, true);
+        for i in 0..7 {
+            let at = now + Duration::from_millis(i * 510);
+            let monitor = r.monitors.get_mut(&5).unwrap();
+            assert!(!monitor.feedback(at));
+            assert!(!monitor.feedback(at + Duration::from_millis(10)));
+        }
+        let next = now + Duration::from_millis(3570);
+        assert!(!r.monitors.get_mut(&6).unwrap().feedback(next));
+        assert!(r.monitors.get_mut(&5).unwrap().feedback(next));
+        r.cooldown(next + REPAIR_COOLDOWN);
+        r.cooldown(next + Duration::from_secs(3));
+        assert!(r.monitors.values().all(|m| m.requests.is_empty()));
+        assert!(!r.ready(next + Duration::from_secs(59)));
+        assert!(r.ready(next + REPAIR_COOLDOWN));
+    }
+
+    #[test]
+    fn sparse_feedback_needs_a_recent_gap_and_does_not_loop() {
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let mut r = DesktopRepair::default();
+        let tx = r.observe(2, true);
+        let m = r.monitors.get_mut(&2).unwrap();
+        tx.send_modify(|s| s.gap = Some(at(0)));
+        assert!(!m.sparse_failure(at(1)));
+        for s in [1, 7, 24] {
+            assert!(!m.feedback(at(s)));
+        }
+        assert!(!m.sparse_failure(at(24)));
+        tx.send_modify(|s| s.gap = Some(at(16)));
+        assert!(m.sparse_failure(at(24)));
+        tx.send_modify(|s| s.gap = Some(at(26)));
+        assert!(m.sparse_failure(at(26)));
+        assert!(!m.sparse_failure(at(31)));
+        m.sparse_attempted = true;
+        assert!(!m.sparse_failure(at(26)));
+    }
+
+    #[test]
+    fn low_rate_requires_live_delivery_baseline_and_continuous_hmd_reports() {
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let (tx, rx) = watch::channel(DeliveryStatus::default());
+        let mut m = VideoMonitor::new(rx);
+        let mut report = |s, fps| {
+            tx.send_modify(|v| v.active = Some(at(s)));
+            m.low_rate(fps, at(s))
+        };
+        for s in 0..6 {
+            assert!(!report(s, 0));
+        }
+        assert!(!report(6, 90));
+        for s in [7, 8, 12, 13, 14, 15] {
+            assert!(!report(s, 1));
+        }
+        assert!(report(16, 1));
+        drop(tx);
+        assert!(!m.low_rate(1, at(16)));
     }
 }
 

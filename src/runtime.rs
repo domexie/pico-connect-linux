@@ -33,6 +33,26 @@ use crate::vr::steamvr_install::write_driver_full_config;
 
 const MAX_LOG_LINES: usize = 250;
 
+/// Manual recovery operates on just one display of the selected session.
+#[derive(Debug, Clone, Copy)]
+pub enum DesktopVideoAction {
+    Keyframe,
+    Rebind,
+    Restart,
+    Refresh,
+}
+
+impl DesktopVideoAction {
+    pub fn supported(self, protocol: crate::headset::PeerProtocol, usb: bool) -> bool {
+        match self {
+            Self::Keyframe | Self::Restart => true,
+            Self::Rebind | Self::Refresh => {
+                protocol == crate::headset::PeerProtocol::Modern && !usb
+            }
+        }
+    }
+}
+
 /// Live control command sent from GUI/CLI to active connected HMD session(s).
 #[derive(Debug, Clone)]
 pub enum TrackingControlCmd {
@@ -75,6 +95,11 @@ pub enum TrackingControlCmd {
     UpdateDisplayLayout(Vec<DisplayInfo>),
     /// Toggle whether HMD/GUI layout changes are also applied to Linux desktop (`kscreen-doctor`/`xrandr`)
     SetSyncLayoutToOs(bool),
+    DesktopVideo {
+        session_id: u64,
+        display_id: String,
+        action: DesktopVideoAction,
+    },
     /// Desktop touch input mode (presses become touches)
     SetTouchInput(bool),
     /// Audio routing while streaming (applies to the next started audio stream pair)
@@ -110,6 +135,7 @@ pub struct ConnectedPeerInfo {
     pub peer_addr: String,
     pub is_usb: bool,
     pub desktop_streaming: bool,
+    pub desktop_display_ids: Vec<String>,
     pub vr_streaming: bool,
 }
 

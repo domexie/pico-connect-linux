@@ -11,7 +11,7 @@ use pico_connect_linux::desktop::display::{apply_os_display_layout, detect_displ
 use pico_connect_linux::desktop::pch_portal::PchEdge;
 use pico_connect_linux::proto::ps_rpc::pico_connect::{InputDeviceEvent, InputDeviceType};
 use pico_connect_linux::proto::ps_rpc::{SideType, Vector};
-use pico_connect_linux::runtime::{TrackingControlCmd, start_server_runtime};
+use pico_connect_linux::runtime::{DesktopVideoAction, TrackingControlCmd, start_server_runtime};
 use pico_connect_linux::vr::steamvr_install::{
     inspect_steamvr_status, install_and_register_steamvr, launch_steamvr, unregister_steamvr,
     write_driver_full_config, write_hand_gestures,
@@ -303,6 +303,31 @@ impl Gui {
             self.saved_settings = Some(cur);
             self.settings_dirty_since = None;
         }
+    }
+
+    pub fn desktop_video(
+        &mut self,
+        session_id: u64,
+        display_id: String,
+        action: DesktopVideoAction,
+    ) {
+        self.send(TrackingControlCmd::DesktopVideo {
+            session_id,
+            display_id,
+            action,
+        });
+        let message = match action {
+            DesktopVideoAction::Keyframe => self.t("已请求关键帧", "Keyframe requested"),
+            DesktopVideoAction::Rebind => self.t(
+                "已请求重协商视频流并补发关键帧",
+                "Video rebind and keyframe requested",
+            ),
+            DesktopVideoAction::Restart => {
+                self.t("已请求重启本机视频", "Local video restart requested")
+            }
+            DesktopVideoAction::Refresh => self.t("已请求恢复画面", "Video refresh requested"),
+        };
+        self.toast(message.to_owned(), true);
     }
 
     pub fn release_cursor(&self) {

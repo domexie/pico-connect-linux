@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod capture;
+mod delivery;
 pub mod display;
 pub mod gst_pipeline;
 pub mod input;

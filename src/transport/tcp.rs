@@ -225,12 +225,27 @@ enum VideoTx {
     Managed(Arc<QueuedVideoQueue>),
 }
 
+// A desktop rebind is valid only on the socket on which it was requested. Unlike
+// ordinary controls, it must not survive a new PRC1 writer or a cancelled request.
+struct PendingControl {
+    packet: TransportPacket,
+    expires: Instant,
+    owner: std::sync::Weak<()>,
+}
+
+impl PendingControl {
+    fn live_packet(&self, now: Instant) -> Option<TransportPacket> {
+        (now < self.expires && self.owner.strong_count() != 0).then(|| self.packet.clone())
+    }
+}
+
 /// Handle for sending multiplexed packets to a connected peer (TCP or USB).
 /// Uses a dedicated high-priority control/audio queue and a small bounded video queue
 /// so congested video never head-of-line blocks KeepAlive, ClockSync, haptics, or audio.
 #[derive(Clone)]
 pub struct PeerSender {
     ctrl_tx: mpsc::Sender<TransportPacket>,
+    pending_tx: watch::Sender<Option<PendingControl>>,
     video_tx: VideoTx,
     peer_addr: String,
     is_usb: bool,
@@ -246,6 +261,7 @@ impl PeerSender {
     ) -> Self {
         Self {
             ctrl_tx,
+            pending_tx: watch::Sender::new(None),
             video_tx: VideoTx::Mpsc(video_tx),
             peer_addr,
             is_usb,
@@ -261,6 +277,7 @@ impl PeerSender {
     ) -> Self {
         Self {
             ctrl_tx,
+            pending_tx: watch::Sender::new(None),
             video_tx: VideoTx::Managed(video_queue),
             peer_addr,
             is_usb: false,
@@ -310,6 +327,24 @@ impl PeerSender {
                 Err(anyhow::anyhow!("transport control channel closed"))
             }
         }
+    }
+
+    /// One replaceable, socket-local control. The session keeps `permit` alive
+    /// until the request is acknowledged, superseded or timed out.
+    pub(crate) fn try_send_rebind(
+        &self,
+        channel: u8,
+        payload: Bytes,
+        expires: Instant,
+        permit: &Arc<()>,
+    ) -> Result<()> {
+        self.pending_tx
+            .send(Some(PendingControl {
+                packet: TransportPacket { channel, payload },
+                expires,
+                owner: Arc::downgrade(permit),
+            }))
+            .map_err(|_| anyhow::anyhow!("no active TCP writer for desktop rebind"))
     }
 
     /// Non-blocking audio send that reserves headroom in `ctrl_tx` for RPC/KeepAlive
@@ -661,6 +696,7 @@ fn write_half_raw_fd(_w: &OwnedWriteHalf) -> i32 {
 async fn run_writer_half(
     mut writer: OwnedWriteHalf,
     mut ctrl_rx: mpsc::Receiver<TransportPacket>,
+    mut pending_rx: watch::Receiver<Option<PendingControl>>,
     video_queue: Arc<QueuedVideoQueue>,
     resync_tx: watch::Sender<u64>,
     mut cancel_rx: watch::Receiver<bool>,
@@ -690,6 +726,13 @@ async fn run_writer_half(
                     break;
                 }
             },
+            Ok(()) = pending_rx.changed() => {
+                let pending = pending_rx.borrow_and_update();
+                let Some(packet) = pending.as_ref().and_then(|p| p.live_packet(Instant::now())) else {
+                    continue;
+                };
+                packet
+            }
             _ = tcp_tick.tick() => {
                 // 1. Drop stale queued video if head-of-queue aged past 120ms
                 let (stale_cnt, stale_bytes, oldest_ms) = video_queue.purge_if_stale(STALE_VIDEO_AGE);
@@ -884,6 +927,8 @@ fn spawn_tcp_transport_internal(
 
     let vq_sup = Arc::clone(&video_queue);
     let addr_sup = addr_str.clone();
+    let sender = PeerSender::new_managed(ctrl_tx, video_queue, addr_str, resync_rx);
+    let pending_tx = sender.pending_tx.clone();
     tokio::spawn(async move {
         let mut cur_stream = stream;
         let mut cur_in_tx = in_tx;
@@ -898,6 +943,8 @@ fn spawn_tcp_transport_internal(
             let mut w_handle = tokio::spawn(run_writer_half(
                 writer,
                 ctrl_rx,
+                // A new subscription sees future messages only, not the previous socket's slot.
+                pending_tx.subscribe(),
                 Arc::clone(&vq_sup),
                 resync_tx.clone(),
                 cancel_rx.clone(),
@@ -1122,16 +1169,48 @@ fn spawn_tcp_transport_internal(
         vq_sup.close();
     });
 
-    (
-        PeerSender::new_managed(ctrl_tx, video_queue, addr_str, resync_rx),
-        in_rx,
-    )
+    (sender, in_rx)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn desktop_rebind_is_revocable_and_never_replayed_on_reconnect() {
+        let (ctrl, mut rx) = mpsc::channel(2);
+        let (video, _) = mpsc::channel(1);
+        let sender = PeerSender::new(ctrl, video, "test".into(), false);
+        let mut writer = sender.pending_tx.subscribe();
+        let permit = Arc::new(());
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(5);
+        let send = |token: &Arc<()>| {
+            sender.try_send_rebind(4, Bytes::from_static(b"bind"), expires, token)
+        };
+        send(&permit).unwrap();
+        assert!(writer.has_changed().unwrap());
+        {
+            let pending = writer.borrow_and_update();
+            let item = pending.as_ref().unwrap();
+            assert_eq!(item.live_packet(now).unwrap().channel, 4);
+            assert!(item.live_packet(expires).is_none());
+            drop(permit);
+            assert!(item.live_packet(now).is_none());
+        }
+        let next = Arc::new(());
+        send(&next).unwrap();
+        assert!(sender.try_send_ctrl(0, Bytes::from_static(b"rpc")).unwrap());
+        drop(writer);
+        assert!(send(&next).is_err());
+        let rebound = sender.pending_tx.subscribe();
+        assert!(!rebound.has_changed().unwrap());
+        assert_eq!(rx.try_recv().unwrap().channel, 0);
+        assert!(rx.try_recv().is_err());
+        send(&next).unwrap();
+        assert!(rebound.has_changed().unwrap());
+    }
 
     #[test]
     fn tcp_info_congestion_heuristic_detects_retrans_and_saturation() {

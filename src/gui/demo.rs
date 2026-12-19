@@ -49,6 +49,7 @@ pub fn fill(s: &mut Gui) {
         peer_addr: "192.168.1.42:54321".into(),
         is_usb: false,
         desktop_streaming: false,
+        desktop_display_ids: Vec::new(),
         vr_streaming: true,
     });
     st.discovered_peers = vec![DiscoveredPeer {

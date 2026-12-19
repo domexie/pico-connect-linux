@@ -25,6 +25,8 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
+pub(crate) use super::delivery::DeliveryStatus;
+use super::delivery::{Action, Delivery, Keyframes};
 use crate::desktop::virtual_display::{PipeWireCrop, PipeWireSource, VirtualDisplayManager};
 use crate::media::dynamic_packet::{
     DynamicExtension, PicoDynamicHeader, PoseHeader, VideoPacketFormat,
@@ -376,10 +378,39 @@ pub fn spawn_desktop_video_streamer(
     package_type: impl Into<VideoPacketFormat>,
     capture_source: CaptureSource,
     vdisp_mgr: VirtualDisplayManager,
+    cfg: VideoEncoderConfig,
+    sender: PeerSender,
+    keyframe_rx: mpsc::Receiver<()>,
+    stop_rx: watch::Receiver<bool>,
+) {
+    spawn_monitored_desktop_video_streamer(
+        display_id,
+        physical_output,
+        video_channel,
+        package_type,
+        capture_source,
+        vdisp_mgr,
+        cfg,
+        sender,
+        keyframe_rx,
+        stop_rx,
+        watch::channel(DeliveryStatus::default()).0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_monitored_desktop_video_streamer(
+    display_id: String,
+    physical_output: Option<String>,
+    video_channel: Arc<AtomicU8>,
+    package_type: impl Into<VideoPacketFormat>,
+    capture_source: CaptureSource,
+    vdisp_mgr: VirtualDisplayManager,
     mut cfg: VideoEncoderConfig,
     sender: PeerSender,
     mut keyframe_rx: mpsc::Receiver<()>,
     mut stop_rx: watch::Receiver<bool>,
+    status: watch::Sender<DeliveryStatus>,
 ) {
     let package_type = package_type.into();
     // Normalize dimensions to valid even values
@@ -449,6 +480,7 @@ pub fn spawn_desktop_video_streamer(
                     sender,
                     keyframe_rx,
                     stop_rx,
+                    status,
                 )
                 .await;
                 return;
@@ -708,6 +740,7 @@ pub fn spawn_desktop_video_streamer(
             let mut buf = vec![0u8; 64 * 1024];
             let mut frames_this_run: u64 = 0;
             let mut restart_for_keyframe = false;
+            let mut delivery = Delivery::new(&sender, &status);
 
             let startup = tokio::time::sleep(Duration::from_secs(5));
             tokio::pin!(startup);
@@ -746,12 +779,21 @@ pub fn spawn_desktop_video_streamer(
                             }
                             Ok(n) => {
                                 for au in splitter.push(&buf[..n]) {
+                                    match delivery.classify(cfg.codec, &au) {
+                                        Action::Send => {}
+                                        Action::Withhold => continue,
+                                        Action::Restart => {
+                                            restart_for_keyframe = true;
+                                            break;
+                                        }
+                                    }
                                     let pkt = package_desktop_au(package_type, frame_index, au);
                                     let ch = video_channel.load(Ordering::Relaxed);
-                                    sender.try_send_video(ch, pkt);
+                                    delivery.record(sender.try_send_video(ch, pkt));
                                     frame_index = frame_index.wrapping_add(1);
                                     frames_this_run += 1;
                                 }
+                                if restart_for_keyframe { break; }
                             }
                             Err(e) => {
                                 debug!(display = %display_id, "ffmpeg read error: {e}");
@@ -1493,6 +1535,7 @@ async fn run_gstreamer_pipewire_capture(
     sender: PeerSender,
     mut keyframe_rx: mpsc::Receiver<()>,
     mut stop_rx: watch::Receiver<bool>,
+    status: watch::Sender<DeliveryStatus>,
 ) {
     let mut backend = effective_backend(cfg.backend);
     let mut frame_index: u32 = 1;
@@ -1661,6 +1704,8 @@ async fn run_gstreamer_pipewire_capture(
             let mut frames_this_run: u64 = 0;
             let mut restart_for_keyframe = false;
             let mut pacing = FramePacing::default();
+            let mut keys = Keyframes::default();
+            let mut delivery = Delivery::new(&sender, &status);
 
             loop {
                 tokio::select! {
@@ -1679,20 +1724,25 @@ async fn run_gstreamer_pipewire_capture(
                     Some(()) = keyframe_rx.recv() => {
                         // A newly started encoder already begins with a keyframe. Initial
                         // channel negotiation can arrive while the portal is still starting.
-                        if frames_this_run != 0 && last_kf_restart.elapsed() >= Duration::from_millis(250) {
-                            last_kf_restart = Instant::now();
-                            let asked = match control.as_mut() {
-                                Some(c) => c.write_all(b"k").await.is_ok(),
-                                None => false,
-                            };
-                            if asked {
-                                info!(display = %display_id, "keyframe requested -> forcing an IDR");
-                            } else {
-                                warn!(display = %display_id, "keyframe requested; encoder control closed -> restarting GPU PipeWire encoder");
-                                restart_for_keyframe = true;
-                                break;
-                            }
+                        if frames_this_run != 0 {
+                            keys.request(Instant::now());
                         }
+                    }
+                    _ = async {
+                        if let Some(at) = keys.due {
+                            tokio::time::sleep_until(at.into()).await;
+                        }
+                    }, if keys.due.is_some() => {
+                        let asked = match control.as_mut() {
+                            Some(c) => c.write_all(b"k").await.is_ok(),
+                            None => false,
+                        };
+                        if !asked {
+                            warn!(display = %display_id, "encoder control closed; restarting GPU PipeWire encoder for IDR");
+                            restart_for_keyframe = true;
+                            break;
+                        }
+                        keys.sent(Instant::now());
                     }
                     res = stdout.read(&mut buf) => {
                         match res {
@@ -1718,6 +1768,14 @@ async fn run_gstreamer_pipewire_capture(
                                         Some(m) => insert_hevc_cll_sei(au, m.max_cll, m.max_fall),
                                         None => au,
                                     };
+                                    match delivery.classify(cfg.codec, &au) {
+                                        Action::Send => {}
+                                        Action::Withhold => continue,
+                                        Action::Restart => {
+                                            restart_for_keyframe = true;
+                                            break;
+                                        }
+                                    }
                                     let pkt = package_desktop_au(package_type, frame_index, au);
                                     let ch = video_channel.load(Ordering::Relaxed);
                                     if frames_this_run == 0 {
@@ -1729,11 +1787,12 @@ async fn run_gstreamer_pipewire_capture(
                                         );
                                     }
                                     let bytes = pkt.len();
-                                    sender.try_send_video(ch, pkt);
+                                    delivery.record(sender.try_send_video(ch, pkt));
                                     frame_index = frame_index.wrapping_add(1);
                                     frames_this_run += 1;
                                     pacing.frame(bytes, &display_id);
                                 }
+                                if restart_for_keyframe { break; }
                             }
                             Err(e) => {
                                 warn!(display = %display_id, "GPU PipeWire read error: {e}");
@@ -1977,6 +2036,7 @@ async fn run_gstreamer_pipewire_capture(
         let mut buf = vec![0u8; 64 * 1024];
         let mut frames_this_run: u64 = 0;
         let mut restart_for_keyframe = false;
+        let mut delivery = Delivery::new(&sender, &status);
 
         loop {
             tokio::select! {
@@ -2009,6 +2069,14 @@ async fn run_gstreamer_pipewire_capture(
                         }
                         Ok(n) => {
                             for au in splitter.push(&buf[..n]) {
+                                match delivery.classify(cfg.codec, &au) {
+                                    Action::Send => {}
+                                    Action::Withhold => continue,
+                                    Action::Restart => {
+                                        restart_for_keyframe = true;
+                                        break;
+                                    }
+                                }
                                 let pkt = package_desktop_au(package_type, frame_index, au);
                                 let ch = video_channel.load(Ordering::Relaxed);
                                 if frames_this_run == 0 {
@@ -2019,10 +2087,11 @@ async fn run_gstreamer_pipewire_capture(
                                         "first PipeWire desktop video frame transmitted to HMD"
                                     );
                                 }
-                                sender.try_send_video(ch, pkt);
+                                delivery.record(sender.try_send_video(ch, pkt));
                                 frame_index = frame_index.wrapping_add(1);
                                 frames_this_run += 1;
                             }
+                            if restart_for_keyframe { break; }
                         }
                         Err(e) => {
                             warn!(display = %display_id, "PipeWire desktop ffmpeg read error: {e}");

@@ -2,6 +2,7 @@ use rune::{Drag, El, Phase, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Kit, NumberField};
 
 use pico_connect_linux::desktop::pch_portal::PchEdge;
+use pico_connect_linux::runtime::DesktopVideoAction;
 
 use crate::state::Gui;
 use crate::ui::{Tone, group, item, mono, muted, page, pill, row_pad, seg, switch};
@@ -185,6 +186,44 @@ pub fn view(s: &Gui, k: &Kit) -> El {
                     .on_press(move |s: &mut Gui| s.close_virtual_display(id.clone()))
                     .build(k),
             );
+        }
+        if let Some(peer) = &s.st.connected_peer
+            && !peer.vr_streaming
+            && peer.desktop_display_ids.contains(&d.display_id)
+        {
+            let session = peer.session_id;
+            let mut buttons = row().w_full().flex_wrap().gap(8.0);
+            for (action, label) in [
+                (
+                    DesktopVideoAction::Keyframe,
+                    s.t("请求关键帧", "Request keyframe"),
+                ),
+                (
+                    DesktopVideoAction::Rebind,
+                    s.t("重协商并请求关键帧", "Rebind + keyframe"),
+                ),
+                (
+                    DesktopVideoAction::Restart,
+                    s.t("仅重启本机视频", "Restart local video"),
+                ),
+                (
+                    DesktopVideoAction::Refresh,
+                    s.t("完整恢复画面", "Full refresh"),
+                ),
+            ] {
+                if action.supported(peer.protocol, peer.is_usb) {
+                    let id = d.display_id.clone();
+                    buttons = buttons.child(
+                        Button::new(label)
+                            .variant(ButtonVariant::Outline)
+                            .on_press(move |s: &mut Gui| {
+                                s.desktop_video(session, id.clone(), action)
+                            })
+                            .build(k),
+                    );
+                }
+            }
+            r = r.child(buttons);
         }
         disp_rows.push(row_pad(r).key(format!("display-{}", d.display_id)));
     }
