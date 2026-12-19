@@ -38,6 +38,7 @@ pub struct Settings {
     pub package_type: i32,
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
+    pub pipewire_hide_cursor: bool,
     /// Stored under a new key: it used to be the bitrate for a headset request without one
     /// and is now a ceiling, so old values (often the old 30 Mbps default) are not reused.
     #[serde(rename = "desktop_bitrate_max_kbps")]
@@ -58,6 +59,7 @@ pub struct Settings {
     pub performance_panel: bool,
     pub sharpen_rate: u32,
     pub desktop_sharpen_rate: u32,
+    pub desktop_mipmap_bias: f64,
     pub gamma: f32,
     pub color_mode: String,
     // Audio
@@ -114,6 +116,7 @@ impl Settings {
             package_type: c.package_type as i32,
             capture_source: c.capture_source,
             desktop_fps: c.desktop_fps,
+            pipewire_hide_cursor: c.pipewire_hide_cursor,
             desktop_bitrate_kbps: c.desktop_bitrate_kbps,
             desktop_bitrate_unlock: c.desktop_bitrate_unlock,
             vr_width: c.vr_width,
@@ -130,6 +133,7 @@ impl Settings {
             performance_panel: c.performance_panel,
             sharpen_rate: c.sharpen_rate,
             desktop_sharpen_rate: c.desktop_sharpen_rate,
+            desktop_mipmap_bias: c.desktop_mipmap_bias,
             gamma: c.gamma,
             color_mode: c.color_mode.clone(),
             audio_keep_pc_output: c.audio_keep_pc_output,
@@ -173,6 +177,7 @@ impl Settings {
         c.package_type = PackageType::try_from(self.package_type).unwrap_or(d.package_type);
         c.capture_source = self.capture_source;
         c.desktop_fps = self.desktop_fps.clamp(30, 120);
+        c.pipewire_hide_cursor = self.pipewire_hide_cursor;
         c.desktop_bitrate_kbps = self.desktop_bitrate_kbps.clamp(
             5_000,
             pico_connect_linux::session::DESKTOP_UNLOCKED_MAX_KBPS,
@@ -192,6 +197,8 @@ impl Settings {
         c.performance_panel = self.performance_panel;
         c.sharpen_rate = self.sharpen_rate.min(100);
         c.desktop_sharpen_rate = self.desktop_sharpen_rate.min(100);
+        c.desktop_mipmap_bias =
+            pico_connect_linux::session::desktop_mipmap_bias(self.desktop_mipmap_bias);
         c.gamma = if self.gamma.is_finite() {
             self.gamma.clamp(0.5, 1.5)
         } else {
@@ -265,6 +272,8 @@ mod tests {
         let s = Settings {
             protocol: ProtocolMode::Connect10,
             edge: PchEdge::Left,
+            desktop_mipmap_bias: -0.83,
+            pipewire_hide_cursor: true,
             face_tracking_mode: FaceTrackingMode::LipsOnly,
             capture_source: CaptureSource::PipeWire,
             codec: VideoCodecType::KAv1 as i32,
@@ -281,6 +290,8 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"vr_fps": 120, "future_option": 1}"#).unwrap();
         assert_eq!(s.vr_fps, 120);
         assert_eq!(s.protocol, ProtocolMode::Auto);
+        assert_eq!(s.desktop_mipmap_bias, -0.25);
+        assert!(!s.pipewire_hide_cursor);
         assert!(s.edge_capture);
         assert_eq!(s.edge, PchEdge::All);
         assert!(serde_json::from_str::<Settings>(r#"{"edge": "diagonal"}"#).is_err());

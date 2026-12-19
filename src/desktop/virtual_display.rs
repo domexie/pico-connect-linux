@@ -83,6 +83,7 @@ struct PhysicalPortalState {
 
 #[derive(Clone)]
 pub struct VirtualDisplayManager {
+    cursor_mode: CursorMode,
     inner: Arc<Mutex<HashMap<String, ActiveVirtualDisplay>>>,
     physical: Arc<Mutex<Option<PhysicalPortalState>>>,
     physical_in_flight: Arc<AtomicBool>,
@@ -95,7 +96,18 @@ pub struct VirtualDisplayManager {
 
 impl Default for VirtualDisplayManager {
     fn default() -> Self {
+        Self::for_pipewire(false)
+    }
+}
+
+impl VirtualDisplayManager {
+    pub(crate) fn for_pipewire(hide_cursor: bool) -> Self {
         Self {
+            cursor_mode: if hide_cursor {
+                CursorMode::HIDDEN
+            } else {
+                CursorMode::EMBEDDED
+            },
             inner: Arc::new(Mutex::new(HashMap::new())),
             physical: Arc::new(Mutex::new(None)),
             physical_in_flight: Arc::new(AtomicBool::new(false)),
@@ -299,7 +311,7 @@ impl VirtualDisplayManager {
         if self.physical.lock().await.is_some() {
             return;
         }
-        match Self::open_physical_portal(displays, false).await {
+        match self.open_physical_portal(displays, false).await {
             Ok(state) => {
                 info!(
                     mapped = ?state.nodes,
@@ -322,6 +334,7 @@ impl VirtualDisplayManager {
     /// Open the physical-monitor ScreenCast session. With `ask_again` the saved restore token
     /// is not used, so the portal shows its monitor dialog.
     async fn open_physical_portal(
+        &self,
         displays: &[DisplayInfo],
         ask_again: bool,
     ) -> Result<PhysicalPortalState> {
@@ -339,7 +352,7 @@ impl VirtualDisplayManager {
             load_restore_token()
         };
         let select_opts = SelectSourcesOptions::default()
-            .set_cursor_mode(CursorMode::EMBEDDED)
+            .set_cursor_mode(self.cursor_mode)
             .set_sources(SourceType::MONITOR)
             .set_multiple(true)
             .set_restore_token(saved_token.as_deref())
@@ -618,7 +631,7 @@ impl VirtualDisplayManager {
             .context("ScreenCast CreateSession")?;
 
         let select_opts = SelectSourcesOptions::default()
-            .set_cursor_mode(CursorMode::EMBEDDED)
+            .set_cursor_mode(self.cursor_mode)
             .set_sources(SourceType::VIRTUAL)
             .set_multiple(false);
         proxy
@@ -837,7 +850,7 @@ impl VirtualDisplayManager {
         if let Some(old) = self.physical.lock().await.take() {
             let _ = old.session.close().await;
         }
-        match Self::open_physical_portal(&displays, true).await {
+        match self.open_physical_portal(&displays, true).await {
             Ok(state) => {
                 info!(mapped = ?state.nodes, "Wayland ScreenCast physical monitors re-selected");
                 self.publish_shared(&state);
@@ -896,6 +909,18 @@ impl VirtualDisplayManager {
             .values()
             .map(|v| (v.info.clone(), v.pipewire_node_id))
             .collect()
+    }
+}
+
+#[test]
+fn pipewire_cursor_is_embedded_unless_explicitly_hidden() {
+    assert_eq!(
+        VirtualDisplayManager::new().cursor_mode,
+        CursorMode::EMBEDDED
+    );
+    for (hide, expected) in [(false, CursorMode::EMBEDDED), (true, CursorMode::HIDDEN)] {
+        let manager = VirtualDisplayManager::for_pipewire(hide);
+        assert_eq!(manager.cursor_mode, expected);
     }
 }
 

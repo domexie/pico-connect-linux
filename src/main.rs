@@ -12,7 +12,9 @@ use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
 use pico_connect_linux::runtime::{RuntimeState, start_server_runtime};
-use pico_connect_linux::session::{ServerConfig, default_device_name};
+use pico_connect_linux::session::{
+    DEFAULT_DESKTOP_MIPMAP_BIAS, ServerConfig, default_device_name, desktop_mipmap_bias,
+};
 use pico_connect_linux::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
 use pico_connect_linux::vr::session::{VrFrameSource, VrTrackingHub};
 use pico_connect_linux::vr::steamvr_install::{
@@ -79,6 +81,16 @@ enum CompletionShellArg {
     Elvish,
 }
 
+fn parse_desktop_mipmap_bias(raw: &str) -> Result<f64, String> {
+    let value = raw
+        .parse::<f64>()
+        .map_err(|_| "expected a number from -1 to 0.5")?;
+    if !(-1.0..=0.5).contains(&value) {
+        return Err("desktop anti-flicker strength must be between -1 and 0.5".into());
+    }
+    Ok(desktop_mipmap_bias(value))
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "pico-connect-linux",
@@ -116,6 +128,10 @@ struct Args {
     /// Desktop target FPS
     #[arg(long, default_value_t = 60)]
     desktop_fps: u32,
+
+    /// Exclude the PC cursor from PipeWire portal streams (including virtual displays).
+    #[arg(long)]
+    pipewire_hide_cursor: bool,
 
     /// Most desktop bitrate (kbps) given to the headset's request (Wi-Fi allows up to 60000,
     /// USB 20000)
@@ -170,6 +186,11 @@ struct Args {
     /// Desktop sharpening intensity (0..100, official default 0)
     #[arg(long, default_value_t = 0)]
     desktop_sharpen: u32,
+
+    /// Desktop anti-flicker strength (-1..0.5, step 0.01). Higher values soften text edges.
+    #[arg(long, alias = "desktop-anti-flicker", allow_negative_numbers = true,
+          default_value_t = DEFAULT_DESKTOP_MIPMAP_BIAS, value_parser = parse_desktop_mipmap_bias)]
+    desktop_mipmap_bias: f64,
 
     /// Display gamma (0.5..1.5, official default 1.0)
     #[arg(long, default_value_t = 1.0)]
@@ -386,6 +407,7 @@ async fn main() -> anyhow::Result<()> {
             CaptureArg::Test => CaptureSource::TestPattern,
         },
         desktop_fps: args.desktop_fps,
+        pipewire_hide_cursor: args.pipewire_hide_cursor,
         desktop_bitrate_kbps: args.desktop_bitrate,
         desktop_bitrate_unlock: args.desktop_bitrate_unlock,
         vr_width: args.vr_width,
@@ -410,6 +432,7 @@ async fn main() -> anyhow::Result<()> {
         super_resolution: args.super_resolution,
         sharpen_rate: args.sharpen_rate.min(100),
         desktop_sharpen_rate: args.desktop_sharpen.min(100),
+        desktop_mipmap_bias: args.desktop_mipmap_bias,
         gamma: if args.gamma.is_finite() {
             args.gamma.clamp(0.5, 1.5)
         } else {
@@ -485,6 +508,29 @@ async fn main() -> anyhow::Result<()> {
     info!("shutting down pico-connect-linux");
     handle.stop_and_wait().await;
     Ok(())
+}
+
+#[test]
+fn desktop_options_accept_negative_bias_and_hide_the_cursor_only_on_request() {
+    let defaults = Args::try_parse_from(["pico-connect-linux"]).unwrap();
+    assert_eq!(defaults.desktop_mipmap_bias, -0.25);
+    assert!(!defaults.pipewire_hide_cursor);
+    let args = Args::try_parse_from([
+        "pico-connect-linux",
+        "--desktop-anti-flicker",
+        "-0.831",
+        "--pipewire-hide-cursor",
+    ])
+    .unwrap();
+    assert_eq!(args.desktop_mipmap_bias, -0.83);
+    assert!(args.pipewire_hide_cursor);
+
+    let parse = |v| Args::try_parse_from(["pico-connect-linux", "--desktop-mipmap-bias", v]);
+    assert_eq!(parse("-1").unwrap().desktop_mipmap_bias, -1.0);
+    assert_eq!(parse("0.5").unwrap().desktop_mipmap_bias, 0.5);
+    for invalid in ["-1.01", "0.51", "NaN", "inf", "bad"] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
 }
 
 #[cfg(test)]

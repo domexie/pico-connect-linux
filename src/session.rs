@@ -105,6 +105,17 @@ fn now_ms() -> i64 {
     now_us() / 1000
 }
 
+pub const DEFAULT_DESKTOP_MIPMAP_BIAS: f64 = -0.25;
+
+/// Clamp the headset's desktop LOD bias and snap it to the slider's 0.01 steps.
+pub fn desktop_mipmap_bias(value: f64) -> f64 {
+    if !value.is_finite() {
+        return DEFAULT_DESKTOP_MIPMAP_BIAS;
+    }
+    let ticks = (value.clamp(-1.0, 0.5) * 100.0).round() as i32;
+    f64::from(ticks) / 100.0
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     /// PICO Connect protocol: per headset (`Auto`) or forced.
@@ -134,6 +145,8 @@ pub struct ServerConfig {
     /// Desktop touch input mode: headset presses become touches (KDE), hover does not move
     /// the mouse.
     pub desktop_touch: bool,
+    /// Request a cursor-free ScreenCast stream without hiding the cursor on the PC.
+    pub pipewire_hide_cursor: bool,
     /// Enable SSW / ASW half-frame-rate interpolation on headset (`game.asw` + `half_frame_rate_flag`).
     pub asw_enabled: bool,
     /// Wi-Fi VR streaming: the ET-AADT sharp region follows the eye-tracking gaze (else it stays
@@ -145,6 +158,8 @@ pub struct ServerConfig {
     pub sharpen_rate: u32,
     /// Desktop sharpening intensity `0..=100` (official default: 0).
     pub desktop_sharpen_rate: u32,
+    /// Headset-side desktop text anti-flicker strength (mipmap LOD bias).
+    pub desktop_mipmap_bias: f64,
     /// Display gamma `0.5..=1.5` (official default: 1.0).
     pub gamma: f32,
     /// Color mode (`"default"`, `"vivid"`, `"bright"`, `"natural"`).
@@ -408,11 +423,13 @@ impl Default for ServerConfig {
             vr_resolution_preset: "uhdplus".to_string(),
             bit_depth_10: false,
             desktop_touch: false,
+            pipewire_hide_cursor: false,
             asw_enabled: false,
             stream_live_gaze: true,
             super_resolution: false,
             sharpen_rate: 20,
             desktop_sharpen_rate: 0,
+            desktop_mipmap_bias: DEFAULT_DESKTOP_MIPMAP_BIAS,
             gamma: 1.0,
             color_mode: "default".to_string(),
             auto_bitrate: false,
@@ -688,6 +705,15 @@ impl ServerConfig {
         v.to_string()
     }
 
+    /// Keep later connection updates in sync without re-sending unrelated settings.
+    fn desktop_mipmap_update(&mut self, value: f64) -> ChangeConfigEvent {
+        self.desktop_mipmap_bias = desktop_mipmap_bias(value);
+        ChangeConfigEvent {
+            contents: serde_json::json!({"desktop": {"mipmapBias": self.desktop_mipmap_bias}})
+                .to_string(),
+        }
+    }
+
     /// Exact official PICO Connect v20.6.7 wire `config_json_string` schema (`game`, `desktop`,
     /// `connect`, `audio`), verified directly from `InitializePICOConnectInfoEvent` in official
     /// `PICOConnect-v20.6.7.8` Electron `app.asar` (`lp(e)` / `up(e)` / `pp(e)`).
@@ -698,7 +724,7 @@ impl ServerConfig {
             "game": self.default_game_config_value(),
             "desktop": {
                 "sharpenRate": desk_sharpen,
-                "mipmapBias": -0.25,
+                "mipmapBias": desktop_mipmap_bias(self.desktop_mipmap_bias),
                 "clipboard": true,
                 "privacyMode": false
             },
@@ -854,13 +880,14 @@ impl PeerSession {
         let mut input = VirtualInputDevice::try_open();
         input.set_layout(&initial_displays);
         input.set_touch_mode(cfg.desktop_touch);
+        let vdisp_mgr = VirtualDisplayManager::for_pipewire(cfg.pipewire_hide_cursor);
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             cfg,
             sender,
             vr_hub,
             status,
-            vdisp_mgr: VirtualDisplayManager::new(),
+            vdisp_mgr,
             haptic_rx,
             tracking_cmd_rx,
             tracking_cmd_tx: None,
@@ -1718,6 +1745,17 @@ impl PeerSession {
                     self.vr_hub.set_hand_tracking_active(false);
                 }
                 self.send_hand_tracking_state(enable).await?;
+            }
+            TrackingControlCmd::SetDesktopMipmapBias(value) => {
+                let ev = self.cfg.desktop_mipmap_update(value);
+                if self.app_connected {
+                    self.send_switch_notify(event_types::CHANGE_CONFIG, &ev)
+                        .await?;
+                    info!(
+                        bias = self.cfg.desktop_mipmap_bias,
+                        "pushed desktop anti-flicker strength to HMD"
+                    );
+                }
             }
             TrackingControlCmd::PushConfigJson(contents) => {
                 let contents = self.restrict_config_json(contents);
@@ -4917,6 +4955,30 @@ fn desktop_stream_bitrate(
     match u32::try_from(requested_kbps) {
         Ok(req) if req > 0 && !unlocked => req.clamp(4_000, limit),
         _ => limit,
+    }
+}
+
+#[test]
+fn desktop_bias_matches_on_connect_and_live_update() {
+    let mut cfg = ServerConfig::default();
+    assert_eq!(cfg.desktop_mipmap_bias, -0.25);
+    for (input, expected) in [
+        (-1.1, -1.0),
+        (-0.831, -0.83),
+        (0.0, 0.0),
+        (0.6, 0.5),
+        (f64::NAN, -0.25),
+    ] {
+        let event = cfg.desktop_mipmap_update(input);
+        assert_eq!(cfg.desktop_mipmap_bias, expected);
+        let live: serde_json::Value = serde_json::from_str(&event.contents).unwrap();
+        assert_eq!(
+            live,
+            serde_json::json!({"desktop": {"mipmapBias": expected}})
+        );
+        let full: serde_json::Value =
+            serde_json::from_str(&cfg.connection_config_json(false)).unwrap();
+        assert_eq!(full["desktop"]["mipmapBias"], expected);
     }
 }
 

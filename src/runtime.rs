@@ -48,6 +48,8 @@ pub enum TrackingControlCmd {
     },
     /// Push updated official `config_json` via `ChangeConfigEvent` (SR, sharpening, gamma, color, ASW, etc.)
     PushConfigJson(String),
+    /// Update just the desktop anti-flicker strength, not the rest of the GUI settings.
+    SetDesktopMipmapBias(f64),
     /// Toggle SSW / ASW half-frame-rate interpolation (`ChangeHalfFrameRateFlagEvent`)
     SetHalfFrameRate(bool),
     /// Enable/disable PC-to-HMD reverse mouse/keyboard sharing (`PCHEnableEvent`)
@@ -233,6 +235,13 @@ impl RuntimeHandle {
         }
     }
 
+    pub fn set_desktop_mipmap_bias(&self, value: f64) {
+        if let Ok(mut cfg) = self.live_cfg.write() {
+            cfg.desktop_mipmap_bias = value;
+        }
+        self.send_tracking_cmd(TrackingControlCmd::SetDesktopMipmapBias(value));
+    }
+
     pub fn send_tracking_cmd(&self, cmd: TrackingControlCmd) {
         let _ = self.tracking_cmd_tx.send(cmd);
     }
@@ -376,7 +385,7 @@ pub async fn start_server_runtime(
 
     let live_cfg = Arc::new(RwLock::new(cfg.clone()));
 
-    let vdisp_mgr = VirtualDisplayManager::new();
+    let vdisp_mgr = VirtualDisplayManager::for_pipewire(cfg.pipewire_hide_cursor);
 
     // Populate initial display list off the Tokio async worker thread, and pre-warm
     // the Wayland ScreenCast portal in the background so KeepAlive is never blocked

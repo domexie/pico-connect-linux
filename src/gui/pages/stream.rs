@@ -325,6 +325,13 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
             item(
                 k,
+                s.t("PipeWire 嵌入电脑光标", "Embed PC cursor in PipeWire video"),
+                switch(k, !c.pipewire_hide_cursor, |s| {
+                    s.cfg.pipewire_hide_cursor = !s.cfg.pipewire_hide_cursor;
+                }),
+            ),
+            item(
+                k,
                 s.t("帧率", "Frame rate"),
                 slider(
                     k,
@@ -458,6 +465,25 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                     s.cfg.desktop_sharpen_rate = v as u32;
                     if done {
                         s.push_config();
+                    }
+                },
+            ),
+        ),
+        item(
+            k,
+            s.t("桌面抗闪烁强度", "Desktop anti-flicker strength"),
+            slider(
+                k,
+                "desktop-mipmap-bias",
+                c.desktop_mipmap_bias as f32,
+                -1.0..=0.5,
+                0.01,
+                format!("{:.2}", c.desktop_mipmap_bias),
+                |s, v, done| {
+                    let bias = pico_connect_linux::session::desktop_mipmap_bias(f64::from(v));
+                    s.cfg.desktop_mipmap_bias = bias;
+                    if done && let Some(h) = &s.core.handle {
+                        h.set_desktop_mipmap_bias(bias);
                     }
                 },
             ),
