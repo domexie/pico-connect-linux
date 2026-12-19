@@ -36,7 +36,9 @@ use crate::desktop::display::{
     virtual_output_rects,
 };
 use crate::proto::ps_rpc::Vector;
-use crate::proto::ps_rpc::pico_connect::{InputDeviceEvent, InputDeviceType};
+use crate::proto::ps_rpc::pico_connect::{
+    DisplayInfo, DisplayType, InputDeviceEvent, InputDeviceType,
+};
 use crate::runtime::{RuntimeState, TrackingControlCmd, push_runtime_log};
 
 /// Which outer edge of the Linux desktop transitions the mouse into the PICO headset.
@@ -278,6 +280,115 @@ fn edge_barriers(
     (barriers, barrier_edges)
 }
 
+fn is_gnome_wayland(desktop: &str, session_type: &str, has_wayland_display: bool) -> bool {
+    let mut names = desktop.split(':').map(str::trim);
+    let session_type = session_type.trim();
+    (session_type.eq_ignore_ascii_case("wayland")
+        || (session_type.is_empty() && has_wayland_display))
+        && names.clone().any(|name| name.eq_ignore_ascii_case("gnome"))
+        && !names
+            .any(|name| name.eq_ignore_ascii_case("kde") || name.eq_ignore_ascii_case("plasma"))
+}
+
+#[derive(Debug)]
+struct CursorExit {
+    display_id: u64,
+    x: f32,
+    y: f32,
+    safe_return: (f64, f64),
+}
+
+fn cursor_exit(display_id: u64, rect: LogicalMonitorRect, (cx, cy): (f64, f64)) -> CursorExit {
+    let x = f64::from(rect.x);
+    let y = f64::from(rect.y);
+    let width = f64::from(rect.width.max(1));
+    let height = f64::from(rect.height.max(1));
+    // Return inside this monitor to avoid immediately re-triggering capture.
+    let inset_x = 32.0_f64.min(width * 0.25);
+    let inset_y = 32.0_f64.min(height * 0.25);
+    CursorExit {
+        display_id,
+        x: ((cx - x) / width).clamp(0.0, 1.0) as f32,
+        y: ((cy - y) / height).clamp(0.0, 1.0) as f32,
+        safe_return: (
+            cx.clamp(x + inset_x, x + width - inset_x),
+            cy.clamp(y + inset_y, y + height - inset_y),
+        ),
+    }
+}
+
+/// Mutter's activation zone and cursor use logical coordinates. DisplayInfo may instead
+/// carry physical pixels, so use it for identification, never to resize the zone.
+fn gnome_cursor_exit(
+    displays: &[DisplayInfo],
+    mut logical_rects: HashMap<String, LogicalMonitorRect>,
+    cursor: (f64, f64),
+    barrier_rect: Option<LogicalMonitorRect>,
+) -> Option<CursorExit> {
+    let (cx, cy) = cursor;
+    if !cx.is_finite() || !cy.is_finite() {
+        return None;
+    }
+    let zone = barrier_rect.filter(|r| r.width > 0 && r.height > 0);
+    if zone.is_none() && logical_rects.is_empty() {
+        return None;
+    }
+    // Resolve virtual display aliases. Without a zone only genuine compositor
+    // rectangles are usable, not the physical fallback added for missing outputs.
+    let layout = zone.is_none().then(|| logical_rects.clone());
+    fill_missing_display_rects(&mut logical_rects, displays);
+    let nearest = || {
+        let mut best = None;
+        let mut best_dist = f64::MAX;
+        for display in displays {
+            let Some(&rect) = logical_rects.get(&display.display_name) else {
+                continue;
+            };
+            if rect.width <= 0 || rect.height <= 0 {
+                continue;
+            }
+            if let Some(layout) = &layout
+                && !layout.contains_key(&display.display_name)
+                && (display.display_type != DisplayType::KDisplayTypePicoVirtual as i32
+                    || !layout.values().any(|r| *r == rect))
+            {
+                continue;
+            }
+            let Ok(id) = display.display_id.parse::<u64>() else {
+                continue;
+            };
+            let x = f64::from(rect.x);
+            let y = f64::from(rect.y);
+            let dx = cx - cx.clamp(x, x + f64::from(rect.width));
+            let dy = cy - cy.clamp(y, y + f64::from(rect.height));
+            let distance = dx * dx + dy * dy;
+            if distance < best_dist {
+                best_dist = distance;
+                best = Some((id, rect));
+            }
+        }
+        best
+    };
+    // The pointer can overshoot the barrier and land nearer another display.
+    let (id, rect) = if let Some(zone) = zone {
+        let id = displays
+            .iter()
+            .find(|d| logical_rects.get(&d.display_name) == Some(&zone))
+            .or_else(|| {
+                displays.iter().find(|d| {
+                    d.connected && d.origin_x == zone.x as f32 && d.origin_y == zone.y as f32
+                })
+            })
+            .and_then(|d| d.display_id.parse().ok())
+            .or_else(|| nearest().map(|(id, _)| id))
+            .unwrap_or(1);
+        (id, zone)
+    } else {
+        nearest()?
+    };
+    Some(cursor_exit(id, rect, cursor))
+}
+
 async fn run_input_capture_loop(
     edge: PchEdge,
     cmd_tx: broadcast::Sender<TrackingControlCmd>,
@@ -386,6 +497,11 @@ async fn run_input_capture_loop(
         format!("Wayland InputCapture PCH armed ({})", edge.label_en()),
     );
 
+    let gnome_wayland = is_gnome_wayland(
+        &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+        &std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty()),
+    ) && !matches!(super::backend::primary().name(), "niri" | "hyprland");
     let mut cmd_rx = cmd_tx.subscribe();
     let mut captured = false;
     let mut activation_id: Option<u32> = None;
@@ -535,15 +651,32 @@ async fn run_input_capture_loop(
                     PchEdge::Bottom => 1.0,
                     _ => 0.5,
                 };
-                if let Some((cx, cy)) = act.cursor_position() {
+                let barrier_rect = active_barrier.map(|(_, rect)| rect);
+                let current_displays = || status.read().map(|s| s.displays.clone()).unwrap_or_default();
+                if gnome_wayland {
+                    // Don't reuse another activation's monitor if this event lacks geometry.
+                    safe_return_pos = None;
+                    if let Some((cx, cy)) = act.cursor_position() {
+                        let logical_rects = detect_logical_rects();
+                        let displays = current_displays();
+                        if let Some(mapped) = gnome_cursor_exit(
+                            &displays, logical_rects, (f64::from(cx), f64::from(cy)), barrier_rect,
+                        ) {
+                            exit_display_id = mapped.display_id;
+                            exit_x = mapped.x;
+                            exit_y = mapped.y;
+                            safe_return_pos = Some(mapped.safe_return);
+                        } else {
+                            warn!(cx, cy, ?barrier_rect, "GNOME exit monitor could not be mapped; using edge center");
+                        }
+                    } else {
+                        warn!(?barrier_rect, "GNOME InputCapture activation has no cursor position; using edge center");
+                    }
+                } else if let Some((cx, cy)) = act.cursor_position() {
                     let mut logical_rects = detect_logical_rects();
-                    let displays = status
-                        .read()
-                        .map(|s| s.displays.clone())
-                        .unwrap_or_default();
+                    let displays = current_displays();
                     // Virtual displays: their compositor output carries another name.
                     fill_missing_display_rects(&mut logical_rects, &displays);
-                    let barrier_rect = active_barrier.map(|(_, rect)| rect);
                     let mut best_dist = f64::MAX;
                     let mut matched_rect = None;
                     // The barrier's own display first: displays are kept apart, but the cursor
@@ -596,19 +729,10 @@ async fn run_input_capture_loop(
                         exit_display_id = id;
                     }
                     if let Some(rect) = matched_rect.or(barrier_rect) {
-                        let x = f64::from(rect.x);
-                        let y = f64::from(rect.y);
-                        let width = f64::from(rect.width.max(1));
-                        let height = f64::from(rect.height.max(1));
-                        exit_x = ((f64::from(cx) - x) / width).clamp(0.0, 1.0) as f32;
-                        exit_y = ((f64::from(cy) - y) / height).clamp(0.0, 1.0) as f32;
-                        // Return inside the monitor to avoid immediately re-triggering capture.
-                        let inset_x = 32.0_f64.min(width * 0.25);
-                        let inset_y = 32.0_f64.min(height * 0.25);
-                        safe_return_pos = Some((
-                            f64::from(cx).clamp(x + inset_x, x + width - inset_x),
-                            f64::from(cy).clamp(y + inset_y, y + height - inset_y),
-                        ));
+                        let mapped = cursor_exit(exit_display_id, rect, (f64::from(cx), f64::from(cy)));
+                        exit_x = mapped.x;
+                        exit_y = mapped.y;
+                        safe_return_pos = Some(mapped.safe_return);
                     }
                 }
 
@@ -872,6 +996,150 @@ async fn run_input_capture_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::ps_rpc::pico_connect::Resolution;
+
+    #[test]
+    fn gnome_mapping_only_applies_to_gnome_wayland() {
+        assert!(is_gnome_wayland("ubuntu:GNOME", "wayland", true));
+        assert!(is_gnome_wayland(" gnome :GNOME-Classic", "", true));
+        assert!(!is_gnome_wayland("GNOME", "x11", true));
+        assert!(!is_gnome_wayland("GNOME", "", false));
+        for desktop in ["KDE", "Plasma:GNOME", "GNOME:KDE", "GNOME-Classic", "niri"] {
+            assert!(!is_gnome_wayland(desktop, "wayland", true));
+        }
+    }
+
+    fn display(id: &str, name: &str) -> DisplayInfo {
+        DisplayInfo {
+            display_id: id.into(),
+            display_name: name.into(),
+            display_type: DisplayType::KDisplayTypePhysical as i32,
+            connected: true,
+            current_resolution: Some(Resolution {
+                width: 2560.0,
+                height: 1600.0,
+                scale: 1.0,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn layout() -> HashMap<String, LogicalMonitorRect> {
+        HashMap::from([("eDP-1".into(), rect(0, 0, 1920, 1200))])
+    }
+
+    fn assert_position(mapped: &CursorExit, id: u64, x: f32, y: f32) {
+        assert_eq!(mapped.display_id, id);
+        assert!(
+            (mapped.x - x).abs() < 0.00001,
+            "x={} expected {x}",
+            mapped.x
+        );
+        assert!(
+            (mapped.y - y).abs() < 0.00001,
+            "y={} expected {y}",
+            mapped.y
+        );
+    }
+
+    #[test]
+    fn fractional_scaling_preserves_right_edge_height() {
+        let displays = [display("1", "eDP-1")];
+        for (cy, expected) in [(300.0, 0.25), (900.0, 0.75)] {
+            let mapped = gnome_cursor_exit(&displays, layout(), (1920.0, cy), None).unwrap();
+            assert_position(&mapped, 1, 1.0, expected);
+            assert_eq!(mapped.safe_return, (1888.0, cy));
+        }
+    }
+
+    #[test]
+    fn all_edges_preserve_noncentral_crossing_positions() {
+        let displays = [display("1", "eDP-1")];
+        for (cursor, expected) in [
+            ((0.0, 300.0), (0.0, 0.25)),
+            ((1440.0, 0.0), (0.75, 0.0)),
+            ((1440.0, 1200.0), (0.75, 1.0)),
+        ] {
+            let mapped = gnome_cursor_exit(&displays, layout(), cursor, None).unwrap();
+            assert_position(&mapped, 1, expected.0, expected.1);
+        }
+    }
+
+    #[test]
+    fn negative_origin_and_rotated_monitors_select_the_right_display() {
+        let displays = [
+            display("1", "eDP-1"),
+            display("2", "DP-1"),
+            display("3", "DP-2"),
+        ];
+        let mut rects = layout();
+        rects.insert("DP-1".into(), rect(-1920, 0, 1920, 1080));
+        rects.insert("DP-2".into(), rect(0, 1200, 1200, 1920));
+        let left = gnome_cursor_exit(&displays, rects.clone(), (-1920.0, 270.0), None).unwrap();
+        assert_position(&left, 2, 0.0, 0.25);
+        let bottom = gnome_cursor_exit(&displays, rects, (900.0, 3120.0), None).unwrap();
+        assert_position(&bottom, 3, 0.75, 1.0);
+        assert_eq!(bottom.safe_return, (900.0, 3088.0));
+    }
+
+    #[test]
+    fn coordinates_just_outside_an_edge_are_clamped() {
+        let displays = [display("1", "eDP-1")];
+        let mapped = gnome_cursor_exit(&displays, layout(), (1920.25, -0.25), None).unwrap();
+        assert_position(&mapped, 1, 1.0, 0.0);
+        assert_eq!(mapped.safe_return, (1888.0, 32.0));
+    }
+
+    #[test]
+    fn virtual_barrier_wins_when_cursor_overshoots_towards_another_display() {
+        let mut virtual_display = display("1001", "PICO Virtual");
+        virtual_display.display_type = DisplayType::KDisplayTypePicoVirtual as i32;
+        let displays = [display("1", "eDP-1"), virtual_display];
+        let mut rects = layout();
+        let zone = rect(1984, 0, 3840, 2176);
+        rects.insert("Virtual-x".into(), zone);
+        let right = gnome_cursor_exit(&displays, rects.clone(), (5824.0, 544.0), None).unwrap();
+        assert_position(&right, 1001, 1.0, 0.25);
+        let mapped = gnome_cursor_exit(&displays, rects, (1921.0, 544.0), Some(zone)).unwrap();
+        assert_position(&mapped, 1001, 0.0, 0.25);
+        assert_eq!(mapped.safe_return, (2016.0, 544.0));
+    }
+
+    #[test]
+    fn portal_zone_preserves_logical_scale_without_backend_geometry() {
+        let mut second = display("2", "DP-1");
+        second.origin_x = 1920.0;
+        let displays = [display("1", "eDP-1"), second];
+        let zone = rect(1920, 0, 1920, 1200);
+        let left =
+            gnome_cursor_exit(&displays, HashMap::new(), (1920.0, 300.0), Some(zone)).unwrap();
+        assert_position(&left, 2, 0.0, 0.25);
+        let right =
+            gnome_cursor_exit(&displays, HashMap::new(), (3840.0, 300.0), Some(zone)).unwrap();
+        assert_position(&right, 2, 1.0, 0.25);
+        assert_eq!(right.safe_return, (3808.0, 300.0));
+    }
+
+    #[test]
+    fn portal_zone_can_map_an_exit_before_displays_are_known() {
+        let zone = rect(-1920, 100, 1920, 1200);
+        let mapped = gnome_cursor_exit(&[], HashMap::new(), (-480.0, 1300.0), Some(zone)).unwrap();
+        assert_position(&mapped, 1, 0.75, 1.0);
+        assert_eq!(mapped.safe_return, (-480.0, 1268.0));
+    }
+
+    #[test]
+    fn unknown_layout_does_not_turn_physical_pixels_into_logical_coordinates() {
+        let displays = [display("1", "eDP-1")];
+        let cursor = (1920.0, 300.0);
+        assert!(gnome_cursor_exit(&displays, HashMap::new(), cursor, None).is_none());
+        assert!(gnome_cursor_exit(&[display("1", "unknown")], layout(), cursor, None).is_none());
+        let invalid = Some(rect(0, 0, 0, 1200));
+        assert!(gnome_cursor_exit(&displays, HashMap::new(), cursor, invalid).is_none());
+        let partial = HashMap::from([("eDP-1".into(), rect(0, 0, 0, 1200))]);
+        assert!(gnome_cursor_exit(&displays, partial, cursor, None).is_none());
+        assert!(gnome_cursor_exit(&displays, layout(), (f64::NAN, 0.0), None).is_none());
+    }
 
     fn rect(x: i32, y: i32, width: i32, height: i32) -> LogicalMonitorRect {
         LogicalMonitorRect {
